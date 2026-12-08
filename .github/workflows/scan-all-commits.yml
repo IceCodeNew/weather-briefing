@@ -4,8 +4,9 @@ on:
   push:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
-  # A run scans the commits of its own push, so a cancelled run leaves them unscanned.
+  group: ${{ github.workflow }}-${{ github.run_id }}
+  # A run scans the commits of its own push only, so the group is unique per run: a newer
+  # push must never cancel or replace a run, which would leave its commits unscanned.
   cancel-in-progress: false
 
 jobs:
