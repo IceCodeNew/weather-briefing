@@ -88,8 +88,10 @@ class RSSSource:
 
     async def fetch(self, config: FeedConfig) -> tuple[Article, ...]:
         """Fetch and normalize all usable articles from one RSS source."""
-        response_text = await self._fetch_with_retry(config)
-        parsed = feedparser.parse(response_text)
+        response = await self._fetch_with_retry(config)
+        # feedparser must get the raw bytes: given a str it treats the whole document
+        # as a URL, and urlsplit memoises its argument, so each feed body stays cached.
+        parsed = feedparser.parse(response.content, response_headers=response.headers)
         if parsed.bozo and not parsed.entries:
             msg = f"RSS parser rejected source {config.id}"
             raise SourceFetchError(msg)
@@ -133,7 +135,7 @@ class RSSSource:
             )
         return tuple(articles)
 
-    async def _fetch_with_retry(self, config: FeedConfig) -> str:
+    async def _fetch_with_retry(self, config: FeedConfig) -> httpx.Response:
         attempts_made = 0
         for attempt in range(1, self._max_attempts + 1):
             retry_after: float | None = None
@@ -153,7 +155,7 @@ class RSSSource:
             except httpx.HTTPError:
                 break
             else:
-                return response.text
+                return response
             if attempt < self._max_attempts:
                 delay = random.uniform(self._retry_min_seconds, self._retry_max_seconds)  # noqa: S311
                 await asyncio.sleep(max(delay, retry_after or 0.0))
