@@ -67,6 +67,15 @@ def _retry_after_seconds(response: httpx.Response) -> float | None:
     return max(0.0, float(seconds))
 
 
+def _decoding_headers(response: httpx.Response) -> dict[str, str]:
+    """Return the declared charset hint for feedparser when the media type allows it."""
+    content_type = response.headers.get("content-type", "")
+    media_type, _, parameters = content_type.partition(";")
+    if "charset=" not in parameters.lower() or not media_type.strip().lower().endswith("xml"):
+        return {}
+    return {"content-type": content_type}
+
+
 class RSSSource:
     """Fetch, retry, clean, and normalize RSS feed entries."""
 
@@ -88,8 +97,12 @@ class RSSSource:
 
     async def fetch(self, config: FeedConfig) -> tuple[Article, ...]:
         """Fetch and normalize all usable articles from one RSS source."""
-        response_text = await self._fetch_with_retry(config)
-        parsed = feedparser.parse(response_text)
+        feed_bytes, response_headers = await self._fetch_with_retry(config)
+        # feedparser must get the raw bytes: a decoded str makes it treat the whole
+        # document as a URL and urlparse it, and urlsplit memoizes its argument, so
+        # each distinct feed body stayed cached as a ~1 MB key plus its split result.
+        # Passing the response headers keeps the HTTP charset as a decoding fallback.
+        parsed = feedparser.parse(feed_bytes, response_headers=response_headers)
         if parsed.bozo and not parsed.entries:
             msg = f"RSS parser rejected source {config.id}"
             raise SourceFetchError(msg)
@@ -133,7 +146,7 @@ class RSSSource:
             )
         return tuple(articles)
 
-    async def _fetch_with_retry(self, config: FeedConfig) -> str:
+    async def _fetch_with_retry(self, config: FeedConfig) -> tuple[bytes, dict[str, str]]:
         attempts_made = 0
         for attempt in range(1, self._max_attempts + 1):
             retry_after: float | None = None
@@ -153,7 +166,7 @@ class RSSSource:
             except httpx.HTTPError:
                 break
             else:
-                return response.text
+                return response.content, _decoding_headers(response)
             if attempt < self._max_attempts:
                 delay = random.uniform(self._retry_min_seconds, self._retry_max_seconds)  # noqa: S311
                 await asyncio.sleep(max(delay, retry_after or 0.0))

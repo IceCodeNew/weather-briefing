@@ -40,6 +40,54 @@ async def test_rss_source_marks_configured_verbatim_article(caplog) -> None:
     assert "example.invalid" not in caplog.text
 
 
+async def test_rss_source_decodes_feed_using_its_declared_xml_encoding() -> None:
+    """Decode the feed from its own XML declaration instead of the HTTP charset."""
+    xml = (
+        '<?xml version="1.0" encoding="gbk"?><rss version="2.0"><channel><title>x</title>'
+        "<item><guid>one</guid><title>今日天气</title>"
+        "<link>https://example.invalid/one</link><pubDate>Sun, 12 Jul 2026 23:30:00 GMT</pubDate>"
+        "<description>晴转多云</description></item></channel></rss>"
+    )
+    payload = xml.encode("gbk")
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=payload)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        source = RSSSource(client, max_attempts=1)
+        articles = await source.fetch(FeedConfig(id="authority", name="Authority", url="https://example.invalid/feed"))
+
+    assert len(articles) == 1
+    assert articles[0].title == "今日天气"
+    assert articles[0].content == "晴转多云"
+
+
+async def test_rss_source_falls_back_to_the_http_charset() -> None:
+    """Decode a feed that names its charset only in the Content-Type header."""
+    xml = (
+        '<?xml version="1.0"?><rss version="2.0"><channel><title>x</title>'
+        "<item><guid>one</guid><title>今日天气</title>"
+        "<link>https://example.invalid/one</link><pubDate>Sun, 12 Jul 2026 23:30:00 GMT</pubDate>"
+        "<description>晴转多云</description></item></channel></rss>"
+    )
+    payload = xml.encode("gbk")
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            content=payload,
+            headers={"content-type": "application/rss+xml; charset=gbk"},
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        source = RSSSource(client, max_attempts=1)
+        articles = await source.fetch(FeedConfig(id="authority", name="Authority", url="https://example.invalid/feed"))
+
+    assert len(articles) == 1
+    assert articles[0].title == "今日天气"
+    assert articles[0].content == "晴转多云"
+
+
 async def test_rss_source_skips_verbatim_article_without_cleaned_content() -> None:
     xml = """<?xml version="1.0"?><rss version="2.0"><channel><title>x</title>
     <item><guid>one</guid><title>Official forecast bulletin</title>
