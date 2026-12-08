@@ -266,10 +266,15 @@ def create_any_llm_provider(  # noqa: PLR0913
     if canonical_provider in UNSUPPORTED_JSON_OBJECT_PROVIDERS:
         msg = f"any-llm provider does not support required JSON Object output: {canonical_provider}"
         raise ValueError(msg)
-    client_args: dict[str, object] = {"api_key": api_key, "api_base": api_base}
     if extra_headers:
-        client_args["default_headers"] = extra_headers
-    sdk_client = AnyLLM.create(canonical_provider, **client_args)
+        sdk_client = AnyLLM.create(
+            canonical_provider,
+            api_key=api_key,
+            api_base=api_base,
+            default_headers=extra_headers,
+        )
+    else:
+        sdk_client = AnyLLM.create(canonical_provider, api_key=api_key, api_base=api_base)
     return AnyLLMStructuredProvider(
         sdk_client,
         provider=canonical_provider,
