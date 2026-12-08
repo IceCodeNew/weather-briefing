@@ -16,7 +16,8 @@ on:
 
 concurrency:
   group: weather-briefing-image-${{ github.workflow }}-${{ github.ref_type }}
-  cancel-in-progress: true
+  # A tag run publishes a release, so it never cancels the run in flight; branch runs do.
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 env:
   # renovate: datasource=github-releases depName=static-curl packageName=stunnel/static-curl
@@ -25,6 +26,8 @@ env:
 
 jobs:
   weather-briefing:
+    # A cold multi-platform build installs every dependency; a warm one takes about a minute.
+    timeout-minutes: 45
     if: >-
       github.ref_type == 'tag' ||
       !contains(github.event.head_commit.message, 'Weather-Briefing-Skip-Edge-Image: true')
@@ -49,7 +52,7 @@ jobs:
           persist-credentials: false
       - name: Install static curl
         # Cache writes only run for trusted master or release tag pushes.
-        uses: jdx/mise-action@dad1bfd3df957f44999b559dd69dc1671cb4e9ea # zizmor: ignore[cache-poisoning] v4.2.1
+        uses: jdx/mise-action@dad1bfd3df957f44999b559dd69dc1671cb4e9ea # v4.2.1
         with:
           mise_toml: |
             [tools]
@@ -101,6 +104,7 @@ jobs:
 
   weather-briefing-multiarch:
     runs-on: ubuntu-26.04
+    timeout-minutes: 30
     needs:
       - weather-briefing
     steps:
@@ -155,6 +159,7 @@ jobs:
         env:
           REGISTRY_IMAGE: ${{ env.WEATHER_BRIEFING_IMAGE }}:sha-${{ github.sha }}
         run: |
+          set -euo pipefail
           docker buildx imagetools inspect "${REGISTRY_IMAGE}" \
               | grep -Po '[^ \r\n\t\v]+@sha256:[a-z0-9]+' | xargs -r -t -n 1 docker buildx imagetools inspect --raw
       - name: Run Trivy vulnerability scanner

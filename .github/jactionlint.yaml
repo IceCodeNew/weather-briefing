@@ -1,0 +1,17 @@
+# The default profile reports the checks of actionlint plus the security rules that the
+# zizmor hook used to audit, so one run replaces both tools.
+profile: default
+
+rules:
+  # An ignore that no longer matches a finding hides nothing and should fail instead.
+  unused-ignore: error
+
+# The image workflow runs for pushes to master and for release tags only, so no run that a
+# pull request or a fork controls writes the caches it restores.
+ignores:
+  - rule: cache-poisoning
+    uses: jdx/mise-action
+    reason: the tool cache is written by trusted master and release tag runs only
+  - rule: cache-poisoning
+    uses: docker/build-push-action
+    reason: the gha layer cache is written by trusted master and release tag runs only
