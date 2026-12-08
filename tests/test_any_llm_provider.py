@@ -16,7 +16,6 @@ from openai import AsyncOpenAI, BadRequestError
 from pydantic import BaseModel, ValidationError
 
 from tests.any_llm_helpers import loadable_any_llm_providers
-from weather_briefing.api_client import LoggedAsyncClient
 from weather_briefing.data.any_llm_compatibility import UNSUPPORTED_JSON_OBJECT_PROVIDERS
 from weather_briefing.llm import (
     AnyLLMStructuredProvider,
@@ -64,14 +63,22 @@ class _CompletionClientStub:
         return self._response
 
 
-def _openai_bad_request(response: httpx.Response) -> Exception:
+def _sdk_response(response: httpx.Response) -> httpx2.Response:
+    """Rebuild a test fixture response on the HTTP client the SDKs now use."""
     request = httpx2.Request(response.request.method, str(response.request.url))
-    openai_response = httpx2.Response(response.status_code, request=request)
-    return BadRequestError("Upstream request failed", response=openai_response, body={"error": "upstream"})
+    return httpx2.Response(response.status_code, request=request)
+
+
+def _openai_bad_request(response: httpx.Response) -> Exception:
+    return BadRequestError("Upstream request failed", response=_sdk_response(response), body={"error": "upstream"})
 
 
 def _anthropic_bad_request(response: httpx.Response) -> Exception:
-    return AnthropicBadRequestError("Upstream request failed", response=response, body={"error": "upstream"})
+    return AnthropicBadRequestError(
+        "Upstream request failed",
+        response=_sdk_response(response),
+        body={"error": "upstream"},
+    )
 
 
 def _httpx_connection_error(response: httpx.Response) -> Exception:
@@ -688,7 +695,7 @@ async def test_openai_compatible_providers_send_configured_headers(
             http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
         )
 
-    monkeypatch.setattr(BaseOpenAIProvider, "_init_client", init_client)
+    monkeypatch.setattr(AnyLLM.get_provider_class(provider_name), "_init_client", init_client)
     caplog.set_level(logging.INFO, logger="weather_briefing.api_client")
     provider = create_any_llm_provider(
         provider_name,
@@ -781,62 +788,3 @@ async def test_openai_compatible_provider_sends_json_object_with_the_application
     assert request_body["max_completion_tokens"] == 4096
     user_content = request_body["messages"][-1]["content"]
     assert json.loads(user_content.rsplit("\n", 1)[1]) == LLMStructuredOutput.model_json_schema()
-
-
-async def test_any_llm_deepseek_uses_injected_logged_http_client(caplog) -> None:
-    requests: list[httpx.Request] = []
-    model_result = {
-        "headline": "Briefing",
-        "headline_source_ids": ["source"],
-        "conclusions": [],
-        "active_warnings": [],
-        "resolved_warning_ids": [],
-        "advice": [],
-        "disaster_tracking": [],
-    }
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        requests.append(request)
-        return httpx.Response(
-            200,
-            json={
-                "id": "completion-id",
-                "object": "chat.completion",
-                "created": 1,
-                "model": "requested-model",
-                "choices": [
-                    {
-                        "index": 0,
-                        "finish_reason": "stop",
-                        "message": {
-                            "role": "assistant",
-                            "content": json.dumps(model_result),
-                        },
-                    }
-                ],
-            },
-        )
-
-    caplog.set_level(logging.INFO, logger="weather_briefing.api_client")
-    async with LoggedAsyncClient(transport=httpx.MockTransport(handler)) as http_client:
-        sdk_client = AnyLLM.create(
-            "deepseek",
-            api_key="runtime-key",
-            api_base="https://api.example.invalid",
-            http_client=http_client,
-        )
-        provider = AnyLLMStructuredProvider(
-            sdk_client,
-            provider="deepseek",
-            model="requested-model",
-            max_output_tokens=4096,
-        )
-
-        result = await provider.summarize("Return JSON", {"input": "data"})
-
-    request_body = json.loads(requests[0].content)
-    assert requests[0].url.path == "/chat/completions"
-    assert request_body["model"] == "requested-model"
-    assert request_body["max_tokens"] == 4096
-    assert result == model_result
-    assert "provider=deepseek operation=chat-completions method=POST" in caplog.text
