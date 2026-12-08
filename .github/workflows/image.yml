@@ -52,7 +52,7 @@ jobs:
           persist-credentials: false
       - name: Install static curl
         # Cache writes only run for trusted master or release tag pushes.
-        uses: jdx/mise-action@dad1bfd3df957f44999b559dd69dc1671cb4e9ea # v4.2.1 # jactionlint ignore=cache-poisoning
+        uses: jdx/mise-action@dad1bfd3df957f44999b559dd69dc1671cb4e9ea # v4.2.1
         with:
           mise_toml: |
             [tools]
@@ -66,9 +66,7 @@ jobs:
           echo "path=${context_path}" >> "$GITHUB_OUTPUT"
       - name: Build and push by digest
         id: build
-        # The gha cache scope is written by trusted master and release tag runs only, since the
-        # workflow never triggers on a pull request, so no untrusted run can poison the layers.
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0 # jactionlint ignore=cache-poisoning
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           file: Dockerfile
           platforms: ${{ matrix.platform }}
