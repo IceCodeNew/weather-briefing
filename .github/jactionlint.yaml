@@ -1,0 +1,5 @@
+# The default profile reports the checks of actionlint plus the security rules that the
+# zizmor hook used to audit, so one run replaces both tools. It also adds the policy rules
+# missing-timeout, concurrency-limits and missing-permissions; every job of this repository
+# sets a timeout and the workflows declare permissions.
+profile: default

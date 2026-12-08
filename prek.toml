@@ -17,14 +17,9 @@ hooks = [
 ]
 
 [[repos]]
-repo = "https://github.com/woodruffw/zizmor-pre-commit"
-rev = "e3eebf65325ccc992422292cb7a4baee967cf815"  # frozen: v1.26.1
-hooks = [{ id = "zizmor" }]
-
-[[repos]]
-repo = "https://github.com/rhysd/actionlint"
-rev = "914e7df21a07ef503a81201c76d2b11c789d3fca"  # frozen: v1.7.12
-hooks = [{ id = "actionlint" }]
+repo = "https://github.com/jdx/jactionlint"
+rev = "78d575f30adb2ba976bff105df28d1c152f2b14e"  # frozen: v2.7.1
+hooks = [{ id = "jactionlint-shellcheck" }]
 
 [[repos]]
 repo = "https://github.com/gitleaks/gitleaks"
