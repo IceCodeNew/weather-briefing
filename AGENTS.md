@@ -116,9 +116,8 @@ Before publishing an update, review the complete diff and run:
 
 ```bash
 prek run --all-files
-uv run --with pytest --with pytest-cov -- pytest --cov --cov-branch --cov-report=xml
+uv run pytest
 ```
 
-- Coverage includes all executable repository code, including tests, and must not fall below `master`.
-- Exclude coverage only when testing adds no behavioral confidence, and explain the reason at the exclusion site.
+- Treat coverage as a diagnostic rather than a quota; do not add padded tests solely to raise coverage numbers.
 - Put unrelated changes in separate pull requests.
