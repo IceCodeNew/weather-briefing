@@ -1,12 +1,13 @@
-"""Command-line composition, scheduling, and one-shot execution."""
-
 from __future__ import annotations
 
+import argparse
 import asyncio
 import logging
 import re
+import subprocess
 from contextlib import AsyncExitStack
-from datetime import date
+from datetime import UTC, date, datetime
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pendulum
@@ -14,49 +15,176 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 from dotenv import load_dotenv
 
+from . import __version__
 from .api_client import LoggedAsyncClient
-from .command_parser import build_parser
 from .config import ConfigurationError, Settings, backfill_location_fields, state_path_from_env
-from .delivery import delivery_provider as _delivery_provider
-from .delivery import delivery_providers as _delivery_providers
+from .delivery import delivery_provider, delivery_providers
 from .geocoding import create_location_resolver
-from .llm import LazyServiceStatusLLM
-from .llm import create_llm_provider as _llm_provider
-from .persistence import SQLiteStateStore
-from .persistence import configure_logging as _configure_logging
-from .persistence import locking as persistence_locking
-from .persistence import manage_rendered_text_diagnostics as _manage_rendered_text_diagnostics
-from .persistence import runtime_diagnostics as _runtime_diagnostics
-from .scheduling import briefing_delivery_policy as _briefing_delivery_policy
-from .scheduling import briefing_sent_today as _briefing_sent_today
-from .scheduling import in_schedule as _in_schedule
+from .llm import LazyServiceStatusLLM, create_llm_provider
+from .persistence import (
+    SQLiteStateStore,
+    configure_logging,
+    locking,
+    manage_rendered_text_diagnostics,
+    runtime_diagnostics,
+)
 from .service import BriefingService
-from .service_status import ServiceStatusMonitor
-from .service_status import service_status_providers as _service_status_providers
+from .service_status import ServiceStatusMonitor, service_status_providers
 from .sources import RSSSource
 from .time_utils import parse_aware_datetime
-from .weather import weather_context_provider as _weather_context_provider
+from .weather import weather_context_provider
 
 if TYPE_CHECKING:
-    from pathlib import Path
+    from collections.abc import Sequence
 
     from .models import ResolvedLocation
 
 _LOGGER = logging.getLogger("weather_briefing")
+_DIAGNOSTIC_DURATION_RE = re.compile(r"^(?P<value>[1-9][0-9]*)(?P<unit>[smh])$")
+
+
+def _display_version() -> str:
+    if not __version__.endswith("-dev"):
+        return __version__
+    repo_root = Path(__file__).resolve().parents[1]
+    try:
+        meta = subprocess.run(  # noqa: S603
+            ("git", "-C", str(repo_root), "rev-parse", "--show-toplevel", "--short=7", "HEAD"),  # noqa: S607
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.splitlines()
+        if len(meta) != 2 or Path(meta[0]).resolve() != repo_root:  # noqa: PLR2004
+            return __version__
+        dirty = (
+            "-dirty"
+            if subprocess.run(  # noqa: S603
+                ("git", "-C", str(repo_root), "status", "--porcelain"),  # noqa: S607
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout
+            else ""
+        )
+    except (OSError, subprocess.CalledProcessError):
+        return __version__
+    return f"{__version__.removesuffix('-dev')}{dirty}-g{meta[1]}"
+
+
+class _VersionAction(argparse.Action):
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: str | Sequence[object] | None,
+        option_string: str | None = None,
+    ) -> None:
+        del namespace, values, option_string
+        print(f"{parser.prog} {_display_version()}")  # noqa: T201
+        parser.exit()
+
+
+def _diagnostic_duration_seconds(value: str) -> int:
+    match = _DIAGNOSTIC_DURATION_RE.fullmatch(value)
+    if match is None:
+        msg = "duration must use a positive value followed by s, m, or h"
+        raise argparse.ArgumentTypeError(msg)
+    seconds = int(match.group("value")) * {"s": 1, "m": 60, "h": 3600}[match.group("unit")]
+    if seconds > 86_400:  # noqa: PLR2004
+        msg = "duration cannot exceed 24h"
+        raise argparse.ArgumentTypeError(msg)
+    return seconds
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Generate a stateful weather briefing")
+    parser.add_argument("-V", "--version", action=_VersionAction, nargs=0)
+    sub = parser.add_subparsers(dest="command", required=True)
+    run_p = sub.add_parser("run")
+    run_p.add_argument("kind", choices=("forecast", "briefing"))
+    timing = run_p.add_mutually_exclusive_group()
+    timing.add_argument("--enforce-window", action="store_true")
+    timing.add_argument("--run-now", action="store_true")
+    run_time = run_p.add_mutually_exclusive_group()
+    run_time.add_argument("--at")
+    run_time.add_argument("--date")
+    sub.add_parser("daemon")
+    sub.add_parser("service-status")
+    diag_p = sub.add_parser("diagnostics").add_subparsers(dest="diagnostics_topic", required=True)
+    rt_actions = diag_p.add_parser("rendered-text").add_subparsers(dest="diagnostics_action", required=True)
+    rt_actions.add_parser("enable").add_argument(
+        "--for",
+        dest="duration_seconds",
+        required=True,
+        type=_diagnostic_duration_seconds,
+        metavar="DURATION",
+    )
+    rt_actions.add_parser("status")
+    rt_actions.add_parser("disable")
+    return parser
+
+
+def hour_in_cron(hour: int, cron_hour: str) -> bool:
+    if not 0 <= hour <= 23:  # noqa: PLR2004
+        return False
+    dt = datetime(2000, 1, 1, hour, tzinfo=UTC)
+    return CronTrigger(hour=cron_hour, timezone=UTC).get_next_fire_time(None, dt) == dt
+
+
+def _in_schedule(kind: str, now: pendulum.DateTime, settings: Settings) -> bool:
+    return now.hour == settings.greeting_hour if kind == "forecast" else hour_in_cron(now.hour, settings.hourly_cron)
+
+
+def _briefing_delivery_policy(
+    kind: str,
+    now: pendulum.DateTime,
+    settings: Settings,
+    state: SQLiteStateStore,
+    *,
+    run_now: bool,
+) -> tuple[bool, bool]:
+    if kind != "briefing":
+        return False, False
+    if run_now:
+        return True, False
+    is_last = hour_in_cron(now.hour, settings.hourly_cron) and not any(
+        hour_in_cron(h, settings.hourly_cron) for h in range(now.hour + 1, 24)
+    )
+    if is_last:
+        local_now = now.in_timezone(settings.timezone)
+        if not state.has_briefing_between("briefing", local_now.start_of("day"), local_now):
+            return True, True
+    return False, False
 
 
 def _save_resolved_location_fields(settings: Settings, locations: tuple[ResolvedLocation, ...]) -> None:
     try:
-        changed = backfill_location_fields(settings.locations_path, settings.locations, locations)
+        if backfill_location_fields(settings.locations_path, settings.locations, locations):
+            _LOGGER.info("Saved missing resolved fields to the location configuration")
     except ConfigurationError as exc:
         _LOGGER.warning(
             "Could not save resolved location fields; continuing without updating %s: %s",
             settings.locations_path,
             exc,
         )
-        return
-    if changed:
-        _LOGGER.info("Saved missing resolved fields to the location configuration")
+
+
+def _location_state_path(base_path: Path, location: ResolvedLocation, count: int) -> Path:
+    if count == 1:
+        return base_path
+    return base_path.with_name(f"{base_path.stem}-{location.id}{base_path.suffix or '.sqlite3'}")
+
+
+def _parse_forecast_date(value: str) -> pendulum.Date:
+    if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+        msg = "Forecast date must use YYYY-MM-DD"
+        raise ValueError(msg)
+    try:
+        target = date.fromisoformat(value)
+    except ValueError:
+        msg = "Forecast date must be a valid date"
+        raise ValueError(msg) from None
+    return pendulum.date(target.year, target.month, target.day)
 
 
 async def run(
@@ -67,230 +195,161 @@ async def run(
     forecast_date: str | None = None,
     run_now: bool = False,
 ) -> None:
-    """Compose dependencies and execute one task across configured locations."""
-    async with persistence_locking.serialized_state_run(state_path_from_env()):
-        await _run_unlocked(
-            kind,
-            enforce_window=enforce_window,
-            at=at,
-            forecast_date=forecast_date,
-            run_now=run_now,
+    async with locking.serialized_state_run(state_path_from_env()):
+        settings = await asyncio.to_thread(Settings.from_env)
+        configure_logging(debug=settings.debug)
+        if forecast_date is not None and kind != "forecast":
+            msg = "--date is only supported for run forecast"
+            raise ValueError(msg)
+        now = (
+            pendulum.now(settings.timezone)
+            if at is None
+            else parse_aware_datetime(at, context="Run time").in_timezone(settings.timezone)
         )
-
-
-async def _run_unlocked(
-    kind: str,
-    *,
-    enforce_window: bool,
-    at: str | None,
-    forecast_date: str | None,
-    run_now: bool,
-) -> None:
-    settings = await asyncio.to_thread(Settings.from_env)
-    _configure_logging(debug=settings.debug)
-    if forecast_date is not None and kind != "forecast":
-        msg = "--date is only supported for run forecast"
-        raise ValueError(msg)
-    now = _parse_run_time(at, settings.timezone)
-    target_forecast_date = _parse_forecast_date(forecast_date) if forecast_date is not None else None
-    if target_forecast_date is not None and target_forecast_date < now.in_timezone(settings.timezone).date():
-        msg = "--date cannot be earlier than the current local date; use --at for historical tests"
-        raise ValueError(msg)
-    if enforce_window and not _in_schedule(kind, now, settings):
-        _LOGGER.info("Skipping delayed %s run outside configured local-time window", kind)
-        return
-    _LOGGER.info("Starting %s run at %s", kind, now.to_iso8601_string())
-    async with AsyncExitStack() as stack:
-        diagnostics = stack.enter_context(_runtime_diagnostics(settings.state_path))
-        client = await stack.enter_async_context(
-            LoggedAsyncClient(timeout=settings.http_timeout_seconds, follow_redirects=True)
-        )
-        delivery = _delivery_provider(settings, client, diagnostics)
-        llm_provider = await _llm_provider(settings, diagnostics)
-        stack.push_async_callback(llm_provider.aclose)
-        resolver = create_location_resolver(client, settings.geocoding_cache_path, api_key=settings.geocoding_api_key)
-        _LOGGER.info("Resolving %d location(s)", len(settings.locations))
-        resolutions = [await resolver.resolve_with_metadata(location) for location in settings.locations]
-        locations = tuple(resolution.location for resolution in resolutions)
-        await asyncio.to_thread(_save_resolved_location_fields, settings, locations)
-        for resolution in resolutions:
-            location = resolution.location
-            if location.precision_reduced and not resolution.from_cache:
-                await delivery.publish_alert(
-                    "Location match requires confirmation",
-                    _precision_reduction_notice(location, settings.locations_path),
-                )
-        for location in locations:
-            _LOGGER.info("Processing location %s", location.id)
-            _LOGGER.debug("Location %s display name: %s", location.id, location.name)
-            with SQLiteStateStore(_location_state_path(settings.state_path, location, len(locations))) as state:
-                briefing_sent_today = _briefing_sent_today(kind, now, settings, state, run_now=run_now)
-                force_publish, silent = _briefing_delivery_policy(
-                    kind,
-                    now,
-                    settings,
-                    run_now=run_now,
-                    briefing_sent_today=briefing_sent_today,
-                )
-                service = BriefingService(
-                    settings=settings,
-                    location=location,
-                    state=state,
-                    rss_source=RSSSource(
-                        client,
-                        max_attempts=settings.rss_max_attempts,
-                        retry_min_seconds=settings.rss_retry_min_seconds,
-                        retry_max_seconds=settings.rss_retry_max_seconds,
-                    ),
-                    llm=llm_provider,
-                    notification_decisions=llm_provider,
-                    delivery=delivery,
-                    ops_delivery=delivery,
-                    weather_context_provider=_weather_context_provider(settings, client, location),
-                )
-                body = await service.run(
-                    kind,
-                    now,
-                    forecast_date=target_forecast_date,
-                    force_publish=force_publish,
-                    silent=silent,
-                )
-                if body is not None:
-                    _LOGGER.info("Location %s %s published (%d characters)", location.id, kind, len(body))
-                else:
-                    _LOGGER.info("Location %s %s skipped (no content)", location.id, kind)
+        target_date = _parse_forecast_date(forecast_date) if forecast_date is not None else None
+        if target_date is not None and target_date < now.in_timezone(settings.timezone).date():
+            msg = "--date cannot be earlier than the current local date; use --at for historical tests"
+            raise ValueError(msg)
+        if enforce_window and not _in_schedule(kind, now, settings):
+            _LOGGER.info("Skipping delayed %s run outside configured local-time window", kind)
+            return
+        _LOGGER.info("Starting %s run at %s", kind, now.to_iso8601_string())
+        async with AsyncExitStack() as stack:
+            diagnostics = stack.enter_context(runtime_diagnostics(settings.state_path))
+            client = await stack.enter_async_context(
+                LoggedAsyncClient(timeout=settings.http_timeout_seconds, follow_redirects=True)
+            )
+            delivery = delivery_provider(settings, client, diagnostics)
+            llm = await create_llm_provider(settings, diagnostics)
+            stack.push_async_callback(llm.aclose)
+            resolver = create_location_resolver(
+                client, settings.geocoding_cache_path, api_key=settings.geocoding_api_key
+            )
+            _LOGGER.info("Resolving %d location(s)", len(settings.locations))
+            resolutions = [await resolver.resolve_with_metadata(loc) for loc in settings.locations]
+            locations = tuple(r.location for r in resolutions)
+            await asyncio.to_thread(_save_resolved_location_fields, settings, locations)
+            for res in resolutions:
+                loc = res.location
+                if loc.precision_reduced and not res.from_cache:
+                    matched = loc.matched_name or "no matched name provided"
+                    await delivery.publish_alert(
+                        "Location match requires confirmation",
+                        f'The configured location "{loc.name}" could not be resolved exactly and was matched at '
+                        f'reduced precision as "{matched}" '
+                        f"(latitude {loc.latitude:.7f}, longitude {loc.longitude:.7f}). "
+                        f"Confirm that this location is correct. Add the coordinates to {settings.locations_path} "
+                        "to avoid future lookups and approximation.",
+                    )
+            for loc in locations:
+                _LOGGER.info("Processing location %s", loc.id)
+                _LOGGER.debug("Location %s display name: %s", loc.id, loc.name)
+                with SQLiteStateStore(_location_state_path(settings.state_path, loc, len(locations))) as state:
+                    force_pub, silent = _briefing_delivery_policy(kind, now, settings, state, run_now=run_now)
+                    service = BriefingService(
+                        settings=settings,
+                        location=loc,
+                        state=state,
+                        rss_source=RSSSource(
+                            client,
+                            max_attempts=settings.rss_max_attempts,
+                            retry_min_seconds=settings.rss_retry_min_seconds,
+                            retry_max_seconds=settings.rss_retry_max_seconds,
+                        ),
+                        llm=llm,
+                        delivery=delivery,
+                        ops_delivery=delivery,
+                        weather_context_provider=weather_context_provider(settings, client, loc),
+                    )
+                    body = await service.run(
+                        kind,
+                        now,
+                        forecast_date=target_date,
+                        force_publish=force_pub,
+                        silent=silent,
+                    )
+                    if body is not None:
+                        _LOGGER.info("Location %s %s published (%d characters)", loc.id, kind, len(body))
+                    else:
+                        _LOGGER.info("Location %s %s skipped (no content)", loc.id, kind)
 
 
 async def run_service_status() -> None:
-    """Poll and directly publish official service-status changes."""
-    state_path = state_path_from_env()
-    async with persistence_locking.serialized_state_run(state_path):
+    async with locking.serialized_state_run(state_path_from_env()):
         settings = await asyncio.to_thread(Settings.from_env)
-        _configure_logging(debug=settings.debug)
+        configure_logging(debug=settings.debug)
         if not settings.service_status_providers:
             _LOGGER.info("Skipping service-status run because no providers are configured")
             return
         async with AsyncExitStack() as stack:
-            diagnostics = stack.enter_context(_runtime_diagnostics(settings.state_path))
+            diagnostics = stack.enter_context(runtime_diagnostics(settings.state_path))
             client = await stack.enter_async_context(
                 LoggedAsyncClient(timeout=settings.http_timeout_seconds, follow_redirects=True)
             )
-            delivery_providers = _delivery_providers(
-                settings,
-                client,
-                settings.service_status_publishers,
-                diagnostics,
+            deliveries = tuple(
+                zip(
+                    settings.service_status_publishers,
+                    delivery_providers(settings, client, settings.service_status_publishers, diagnostics),
+                    strict=True,
+                )
             )
-            deliveries = tuple(zip(settings.service_status_publishers, delivery_providers, strict=True))
-            service_status_llm = LazyServiceStatusLLM(lambda: _llm_provider(settings, diagnostics))
-            stack.push_async_callback(service_status_llm.aclose)
+            status_llm = LazyServiceStatusLLM(lambda: create_llm_provider(settings, diagnostics))
+            stack.push_async_callback(status_llm.aclose)
             with SQLiteStateStore(settings.state_path) as state:
                 monitor = ServiceStatusMonitor(
-                    _service_status_providers(settings.service_status_providers, client),
+                    service_status_providers(settings.service_status_providers, client),
                     state.service_status,
                     deliveries,
-                    service_status_llm,
-                    service_status_llm,
+                    status_llm,
+                    status_llm,
                     language=settings.service_status_language,
                 )
                 published = await monitor.run(pendulum.now(settings.timezone))
             _LOGGER.info("Service-status run published %d notification(s)", published)
 
 
-def _location_state_path(base_path: Path, location: ResolvedLocation, location_count: int) -> Path:
-    if location_count == 1:
-        return base_path
-    suffix = base_path.suffix or ".sqlite3"
-    return base_path.with_name(f"{base_path.stem}-{location.id}{suffix}")
-
-
-def _precision_reduction_notice(location: ResolvedLocation, locations_path: Path) -> str:
-    matched_name = location.matched_name or "no matched name provided"
-    return (
-        f'The configured location "{location.name}" could not be resolved exactly and was matched at reduced '
-        f'precision as "{matched_name}" (latitude {location.latitude:.7f}, longitude {location.longitude:.7f}). '
-        f"Confirm that this location is correct. Add the coordinates to {locations_path} to avoid future lookups "
-        "and approximation."
-    )
-
-
-def _parse_run_time(value: str | None, timezone: pendulum.Timezone) -> pendulum.DateTime:
-    if value is None:
-        return pendulum.now(timezone)
-    return parse_aware_datetime(value, context="Run time").in_timezone(timezone)
-
-
-def _parse_forecast_date(value: str) -> pendulum.Date:
-    if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
-        msg = "Forecast date must use YYYY-MM-DD"
-        raise ValueError(msg)
-    try:
-        target = date.fromisoformat(value)
-        return pendulum.date(target.year, target.month, target.day)
-    except ValueError:
-        msg = "Forecast date must be a valid date"
-        raise ValueError(msg) from None
-
-
 async def daemon() -> None:
-    """Run the in-process forecast and briefing scheduler indefinitely."""
     state_path = state_path_from_env()
-    with persistence_locking.daemon_state_owner(state_path):
-        await _daemon(state_path)
-
-
-async def _daemon(state_path: Path) -> None:
-    async with persistence_locking.serialized_state_run(state_path):
-        settings = await asyncio.to_thread(Settings.from_env)
-    _configure_logging(debug=settings.debug)
-    _LOGGER.info("Starting weather-briefing daemon (timezone: %s)", settings.timezone.name)
-    scheduler = AsyncIOScheduler(timezone=settings.timezone)
-    if settings.weather_briefings_enabled:
-        scheduler.add_job(
-            run,
-            CronTrigger(
-                hour=settings.greeting_hour,
-                minute=settings.greeting_minute,
-                timezone=settings.timezone,
-            ),
-            args=("forecast", True),
-            max_instances=1,
-        )
-        scheduler.add_job(
-            run,
-            CronTrigger(
-                hour=settings.hourly_cron,
-                minute=0,
-                timezone=settings.timezone,
-            ),
-            args=("briefing", True),
-            max_instances=1,
-        )
-    if settings.service_status_providers:
-        scheduler.add_job(
-            run_service_status,
-            CronTrigger.from_crontab(
-                settings.service_status_cron,
-                timezone=settings.timezone,
-            ),
-            max_instances=1,
-        )
-    scheduler.start()
-    await asyncio.Event().wait()
+    with locking.daemon_state_owner(state_path):
+        async with locking.serialized_state_run(state_path):
+            settings = await asyncio.to_thread(Settings.from_env)
+        configure_logging(debug=settings.debug)
+        _LOGGER.info("Starting weather-briefing daemon (timezone: %s)", settings.timezone.name)
+        scheduler = AsyncIOScheduler(timezone=settings.timezone)
+        if settings.weather_briefings_enabled:
+            scheduler.add_job(
+                run,
+                CronTrigger(hour=settings.greeting_hour, minute=settings.greeting_minute, timezone=settings.timezone),
+                args=("forecast", True),
+                max_instances=1,
+            )
+            scheduler.add_job(
+                run,
+                CronTrigger(hour=settings.hourly_cron, minute=0, timezone=settings.timezone),
+                args=("briefing", True),
+                max_instances=1,
+            )
+        if settings.service_status_providers:
+            scheduler.add_job(
+                run_service_status,
+                CronTrigger.from_crontab(settings.service_status_cron, timezone=settings.timezone),
+                max_instances=1,
+            )
+        scheduler.start()
+        await asyncio.Event().wait()
 
 
 def main() -> None:
-    """Parse command-line arguments and dispatch the selected command."""
     load_dotenv(override=False)
     args = build_parser().parse_args()
-    _configure_logging(debug=False)
+    configure_logging(debug=False)
     try:
         if args.command == "daemon":
             asyncio.run(daemon())
         elif args.command == "service-status":
             asyncio.run(run_service_status())
         elif args.command == "diagnostics":
-            _manage_rendered_text_diagnostics(
+            manage_rendered_text_diagnostics(
                 state_path_from_env(),
                 args.diagnostics_action,
                 getattr(args, "duration_seconds", None),
