@@ -128,6 +128,17 @@ def telegram_error_reason(response: httpx.Response) -> tuple[str, bool]:
     return reason, reason in _TG_UNAVAILABLE
 
 
+def _validate_send_message(response: httpx.Response) -> None:
+    payload = response.json()
+    if (
+        not isinstance(payload, dict)
+        or payload.get("ok") is not True
+        or not isinstance(message := payload.get("result"), dict)
+        or type(message.get("message_id")) is not int
+    ):
+        _fail("Telegram response does not confirm message delivery")
+
+
 def telegram_delivery(
     client: httpx.AsyncClient, token: str, chat_id: str, diagnostics: RenderedTextDiagnostics | None = None
 ) -> DeliveryProvider:
@@ -163,6 +174,7 @@ def telegram_delivery(
                 extensions=api_call_extensions("telegram", "send-message", response_error_handled=True),
             ),
             classify_error=telegram_error_reason,
+            validate_response=_validate_send_message,
         )
 
     return DeliveryProvider("telegram", send, single_message_limit=TELEGRAM_MAX_MESSAGE_LENGTH, diagnostics=diagnostics)

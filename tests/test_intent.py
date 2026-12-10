@@ -905,7 +905,7 @@ async def test_intent_multi_location_isolation_and_scoped_rss(
             return httpx.Response(200, json=_open_meteo_weather_json())
         if "api.telegram.org" in url:
             telegram_texts.append(str(json.loads(request.content)["text"]))
-            return httpx.Response(200, json={"ok": True})
+            return httpx.Response(200, json={"ok": True, "result": {"message_id": 1}})
         pytest.fail(f"Unexpected HTTP request: {url}")
 
     def handle_llm(kwargs: dict[str, object], _call: int) -> dict[str, object]:
@@ -986,9 +986,11 @@ async def test_intent_readonly_locations_backfill_continues_and_reuses_cache(
         loc_file.chmod(0o644)
 
 
+@pytest.mark.parametrize("unconfirmed", [httpx.Response(503), httpx.Response(200, json={"ok": False})])
 async def test_intent_verbatim_retry_empty_verbatim_skip_stale_obs_and_deferred_carryover(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    unconfirmed: httpx.Response,
 ) -> None:
     _write_json(
         tmp_path / "locations.json",
@@ -1058,9 +1060,9 @@ async def test_intent_verbatim_retry_empty_verbatim_skip_stale_obs_and_deferred_
         if "api.telegram.org" in url:
             text = str(json.loads(request.content)["text"])
             if fail_second_verbatim and "Second verbatim body." in text:
-                return httpx.Response(503, json={"description": "temporarily unavailable"})
+                return unconfirmed
             sent_texts.append(text)
-            return httpx.Response(200, json={"ok": True})
+            return httpx.Response(200, json={"ok": True, "result": {"message_id": 1}})
         pytest.fail(f"Unexpected HTTP request: {url}")
 
     def handle_llm(kwargs: dict[str, object], _call: int) -> dict[str, object]:
@@ -1143,7 +1145,7 @@ async def test_intent_operational_alerts_for_rss_failures_stale_feeds_and_servic
             return httpx.Response(200, json=_open_meteo_weather_json())
         if "api.telegram.org" in url:
             telegram_texts.append(str(json.loads(request.content)["text"]))
-            return httpx.Response(200, json={"ok": True})
+            return httpx.Response(200, json={"ok": True, "result": {"message_id": 1}})
         if "status.openai.com" in url:
             rss = """<?xml version="1.0" encoding="UTF-8"?>
             <rss version="2.0"><channel><title>OpenAI</title>
