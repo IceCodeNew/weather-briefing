@@ -14,19 +14,19 @@ def require_aware_datetime(value: pendulum.DateTime, *, context: str) -> pendulu
     return value
 
 
-def _parse_dt(value: str, *, tz: str | None = None, context: str) -> pendulum.DateTime:
-    parsed = pendulum.parse(value, strict=True) if tz is None else pendulum.parse(value, strict=True, tz=tz)
+def _parse_dt(value: str, *, context: str) -> pendulum.DateTime:
+    parsed = pendulum.parse(value, strict=True, tz=None)
     if not isinstance(parsed, pendulum.DateTime):
         msg = f"{context} must include a date and time"
         raise ValueError(msg)  # noqa: TRY004
-    return require_aware_datetime(parsed, context=context)
+    return parsed
 
 
 def parse_aware_datetime(value: str, *, context: str) -> pendulum.DateTime:
     if not _OFFSET_SUFFIX.search(value):
         msg = f"{context} must include an explicit UTC offset or Z suffix"
         raise ValueError(msg)
-    return _parse_dt(value, context=context)
+    return require_aware_datetime(_parse_dt(value, context=context), context=context)
 
 
 def parse_datetime_with_default_timezone(value: str, default_timezone: str, *, context: str) -> pendulum.DateTime:
@@ -37,7 +37,7 @@ def parse_datetime_with_default_timezone(value: str, default_timezone: str, *, c
         raise ValueError(msg)
     if _OFFSET_SUFFIX.fullmatch(default_timezone):
         return parse_aware_datetime(f"{value}{default_timezone}", context=context)
-    return _parse_dt(value, tz=default_timezone, context=context)
+    return pendulum.timezone(default_timezone).convert(_parse_dt(value, context=context), raise_on_unknown_times=True)
 
 
 def datetime_timezone_specifier(value: pendulum.DateTime, *, context: str) -> str:
