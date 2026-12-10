@@ -9,7 +9,7 @@ import secrets
 from dataclasses import dataclass
 from html import escape, unescape
 from html.parser import HTMLParser
-from typing import TYPE_CHECKING, Literal, Protocol, TypeVar
+from typing import TYPE_CHECKING, Literal, NoReturn, Protocol
 
 import httpx
 from bs4 import BeautifulSoup
@@ -17,22 +17,12 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from .api_client import api_call_extensions
 from .i18n import localization_table, match_language
-from .models import (
-    Advice,
-    Article,
-    BriefingResult,
-    Conclusion,
-    RenderedMessage,
-    RenderedTextDiagnostics,
-    SourceDocument,
-    WeatherWarning,
-)
+from .models import Article, BriefingResult, RenderedMessage, RenderedTextDiagnostics, SourceDocument
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping
 
 _LOGGER = logging.getLogger("weather_briefing.publishers")
-_ItemT = TypeVar("_ItemT")
 FormatMode = Literal["plain", "bark", "telegram"]
 _SAFE_REASON = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 _BRIEFING_LABELS = localization_table("briefing")
@@ -83,8 +73,7 @@ class Publisher(Protocol):
 class DeliveryError(RuntimeError):
     def __init__(self, message: str, *, reason: str, channel_unavailable: bool = False) -> None:
         if not isinstance(reason, str) or _SAFE_REASON.fullmatch(reason) is None:
-            msg = "Delivery error reason must be a lowercase kebab-case label"
-            raise ValueError(msg)
+            _fail("Delivery error reason must be a lowercase kebab-case label")
         if not isinstance(channel_unavailable, bool):
             msg = "channel_unavailable must be a bool"
             raise TypeError(msg)
@@ -97,6 +86,12 @@ class StdoutPublisher:
     async def publish(self, message: RenderedMessage, *, single_message: bool = False, silent: bool = False) -> None:
         del single_message, silent
         print(message.body)  # noqa: T201
+
+
+def _fail(msg: str, cause: Exception | None = None) -> NoReturn:
+    if cause is not None:
+        raise ValueError(msg) from cause
+    raise ValueError(msg)
 
 
 def _plain_msg(body: str, *, title: str | None = None) -> RenderedMessage:
@@ -112,145 +107,96 @@ def _html_msg(body: str) -> RenderedMessage:
     return RenderedMessage(body=body, visible_length=len(BeautifulSoup(body, "html.parser").get_text()))
 
 
-def _format_sections(  # noqa: PLR0913
-    result: BriefingResult,
-    labels: Mapping[str, str],
-    *,
-    format_heading: Callable[[str], str],
-    format_item: Callable[[Conclusion | Advice], str],
-    format_warning: Callable[[WeatherWarning], str],
-    compact: bool = False,
-    include_weather_heading: bool = True,
-) -> list[str]:
-    lines: list[str] = []
-
-    def add(heading: str | None, items: tuple[_ItemT, ...], render: Callable[[_ItemT], str]) -> None:
-        if not items:
-            return
-        if heading is not None:
-            lines.append(format_heading(heading))
-            if not compact:
-                lines.append("")
-        lines.extend(render(item) for item in items)
-        if not compact:
-            lines.append("")
-
-    add(labels["weather"] if include_weather_heading else None, result.conclusions, format_item)
-    add(labels["warnings"], result.active_warnings, format_warning)
-    add(labels["disasters"], result.disaster_tracking, format_item)
-    add(labels["advice"], result.advice, format_item)
-    return lines
-
-
-def render_briefing(
+def render_briefing(  # noqa: C901, PLR0912
     fmt: FormatMode,
     result: BriefingResult,
     reference_articles: tuple[Article, ...],
     context: tuple[SourceDocument, ...],
 ) -> RenderedMessage:
-    labels = _BRIEFING_LABELS[match_language(result.output_language, _BRIEFING_LABELS, "en")]
+    lb = _BRIEFING_LABELS[match_language(result.output_language, _BRIEFING_LABELS, "en")]
     raw_refs = {a.id: (a.source_name.strip() or a.source_id, a.url) for a in reference_articles}
     raw_refs.update({d.id: (d.name, d.url) for d in context})
+    footer: str | None = None
     if fmt == "telegram":
-        links = {
+        refs = {
             sid: f'<a href="{escape(url, quote=True)}">{_html_text(name)}</a>' for sid, (name, url) in raw_refs.items()
         }
-
-        def attr(sids: tuple[str, ...]) -> str:
-            return labels["attribution"].format(
-                sources=labels["html_source_separator"].join(dict.fromkeys(links[s] for s in sids))
-            )
-
-        lines = [f"<b>{_html_text(result.headline)}</b> {attr(result.headline_source_ids)}", ""]
-        lines.extend(
-            _format_sections(
-                result,
-                labels,
-                format_heading=lambda h: f"<b>{_html_text(h)}</b>",
-                format_item=lambda i: f"• {_html_text(i.text)} {attr(i.source_ids)}",
-                format_warning=lambda w: (
-                    f"• <b>{_html_text(w.title)}{labels['status_open']}"
-                    f"{_html_text(w.status)}{labels['status_close']}</b>"
-                    f"{labels['detail_separator']}{_html_text(w.detail)} {attr(w.source_ids)}"
-                ),
-            )
-        )
-        return _html_msg("\n".join(lines).strip())
-    if fmt == "bark":
+        sep = lb["html_source_separator"]
+    elif fmt == "bark":
         ordered = list(result.headline_source_ids)
         for group in (result.conclusions, result.active_warnings, result.disaster_tracking, result.advice):
             for item in group:
                 ordered.extend(item.source_ids)
-        numbered, by_name, footer = {}, {}, []
+        refs, by_name, foot_lines = {}, {}, []
         for sid in dict.fromkeys(ordered):
             name = " ".join(raw_refs[sid][0].split()) or sid
             if (tag := by_name.get(name.casefold())) is None:
                 tag = f"[{len(by_name) + 1}]"
                 by_name[name.casefold()] = tag
-                footer.append(f"{tag} {name}")
-            numbered[sid] = tag
-
-        def attr(sids: tuple[str, ...]) -> str:
-            return "".join(dict.fromkeys(numbered[s] for s in sids))
-
-        lines = _format_sections(
-            result,
-            labels,
-            format_heading=lambda h: h,
-            format_item=lambda i: f"{i.text} {attr(i.source_ids)}",
-            format_warning=lambda w: (
-                f"{w.title}{labels['status_open']}{w.status}{labels['status_close']}"
-                f"{labels['detail_separator']}{w.detail} {attr(w.source_ids)}"
-            ),
-            compact=True,
-            include_weather_heading=False,
-        )
-        lines.append("\n".join(footer))
-        return _plain_msg(
-            "\n".join(lines).strip(), title=f"{result.headline} {attr(result.headline_source_ids)}".strip()
-        )
-    refs = {sid: f"{name}: {url}" for sid, (name, url) in raw_refs.items()}
+                foot_lines.append(f"{tag} {name}")
+            refs[sid] = tag
+        footer, sep = "\n".join(foot_lines), ""
+    else:
+        refs = {sid: f"{name}: {url}" for sid, (name, url) in raw_refs.items()}
+        sep = lb["plain_source_separator"]
 
     def attr(sids: tuple[str, ...]) -> str:
-        return labels["attribution"].format(
-            sources=labels["plain_source_separator"].join(dict.fromkeys(refs[s] for s in sids))
-        )
+        joined = sep.join(dict.fromkeys(refs[s] for s in sids))
+        return joined if fmt == "bark" else lb["attribution"].format(sources=joined)
 
-    lines = [f"{result.headline} {attr(result.headline_source_ids)}", ""]
-    lines.extend(
-        _format_sections(
-            result,
-            labels,
-            format_heading=lambda h: h,
-            format_item=lambda i: f"- {i.text} {attr(i.source_ids)}",
-            format_warning=lambda w: (
-                f"- {w.title}{labels['status_open']}{w.status}{labels['status_close']}"
-                f"{labels['detail_separator']}{w.detail} {attr(w.source_ids)}"
-            ),
-        )
+    is_html, compact = fmt == "telegram", fmt == "bark"
+    txt = _html_text if is_html else (lambda s: s)
+    bullet = "• " if is_html else ("" if compact else "- ")
+    bold = (lambda s: f"<b>{s}</b>") if is_html else (lambda s: s)
+    headline = f"{bold(txt(result.headline))} {attr(result.headline_source_ids)}"
+    lines: list[str] = [] if compact else [headline, ""]
+    sections = (
+        (
+            None if compact else lb["weather"],
+            [f"{bullet}{txt(i.text)} {attr(i.source_ids)}" for i in result.conclusions],
+        ),
+        (
+            lb["warnings"],
+            [
+                f"{bullet}{bold(txt(w.title) + lb['status_open'] + txt(w.status) + lb['status_close'])}"
+                f"{lb['detail_separator']}{txt(w.detail)} {attr(w.source_ids)}"
+                for w in result.active_warnings
+            ],
+        ),
+        (lb["disasters"], [f"{bullet}{txt(i.text)} {attr(i.source_ids)}" for i in result.disaster_tracking]),
+        (lb["advice"], [f"{bullet}{txt(i.text)} {attr(i.source_ids)}" for i in result.advice]),
     )
-    return _plain_msg("\n".join(lines).strip())
+    for heading, items in sections:
+        if not items:
+            continue
+        if heading is not None:
+            lines.append(bold(txt(heading)))
+            if not compact:
+                lines.append("")
+        lines.extend(items)
+        if not compact:
+            lines.append("")
+    if footer is not None:
+        lines.append(footer)
+    body = "\n".join(lines).strip()
+    return _html_msg(body) if is_html else _plain_msg(body, title=headline.strip() if compact else None)
 
 
 def render_pair(fmt: FormatMode, title: str, body: str) -> RenderedMessage:
     if fmt == "telegram":
         return _html_msg(f"<b>{_html_text(title)}</b>\n\n{_html_text(body)}")
-    if fmt == "bark":
-        return _plain_msg(body.strip(), title=title)
-    return _plain_msg(f"{title}\n\n{body}")
+    return _plain_msg(body.strip(), title=title) if fmt == "bark" else _plain_msg(f"{title}\n\n{body}")
 
 
 def split_plain_message(body: str, limit: int) -> tuple[str, ...]:
     if limit <= 0:
-        msg = "Message split limit must be positive"
-        raise ValueError(msg)
+        _fail("Message split limit must be positive")
     if not body or len(body) <= limit:
         return (body,)
     chunks, remaining = [], body
     while len(remaining) > limit:
         earliest = len(remaining) - (math.ceil(len(remaining) / limit) - 1) * limit
-        nl = remaining.rfind("\n", earliest, limit + 1)
-        if nl >= earliest:
+        if (nl := remaining.rfind("\n", earliest, limit + 1)) >= earliest:
             chunks.append(remaining[:nl])
             remaining = remaining[nl + 1 :]
         else:
@@ -263,8 +209,7 @@ def split_plain_message(body: str, limit: int) -> tuple[str, ...]:
 
 def split_message(body: str, limit: int) -> tuple[str, ...]:
     if limit <= 0:
-        msg = "Message split limit must be positive"
-        raise ValueError(msg)
+        _fail("Message split limit must be positive")
     if len(body) <= limit:
         return (body,)
     chunker = _TelegramHTMLChunker(limit)
@@ -361,8 +306,7 @@ async def _publish_chunks(  # noqa: PLR0913
     classify_error: Callable[[httpx.Response], tuple[str, bool]],
     validate_response: Callable[[httpx.Response], None] | None = None,
 ) -> None:
-    log_text = _rendered_text_enabled(diagnostics)
-    title_len = len(title or "")
+    log_text, title_len = _rendered_text_enabled(diagnostics), len(title or "")
     for idx, chunk in enumerate(chunks, start=1):
         if log_text:
             stage = f"{platform.lower()}-chunk-{idx}-of-{len(chunks)}"
@@ -438,11 +382,7 @@ class TelegramPublisher:
     MAX_MESSAGE_LENGTH = 4096
 
     def __init__(
-        self,
-        client: httpx.AsyncClient,
-        token: str,
-        chat_id: str,
-        diagnostics: RenderedTextDiagnostics | None = None,
+        self, client: httpx.AsyncClient, token: str, chat_id: str, diagnostics: RenderedTextDiagnostics | None = None
     ) -> None:
         self._client = client
         self._url = f"https://api.telegram.org/bot{token}/sendMessage"
@@ -483,24 +423,14 @@ class TelegramPublisher:
         )
 
 
-def _bark_cipher(key: str, iv: str) -> AESGCM:
+def _ascii(value: str, label: str, lengths: set[int], length_msg: str) -> bytes:
     try:
-        key_bytes = key.encode("ascii")
+        raw = value.encode("ascii")
     except UnicodeEncodeError as exc:
-        msg = "Bark encryption key must contain only ASCII characters"
-        raise ValueError(msg) from exc
-    if len(key_bytes) not in {16, 24, 32}:
-        msg = "Bark encryption key must contain 16, 24, or 32 ASCII characters"
-        raise ValueError(msg)
-    try:
-        iv_bytes = iv.encode("ascii")
-    except UnicodeEncodeError as exc:
-        msg = "Bark GCM IV must contain only ASCII characters"
-        raise ValueError(msg) from exc
-    if len(iv_bytes) != 12:  # noqa: PLR2004
-        msg = "Bark GCM IV must contain exactly 12 ASCII characters"
-        raise ValueError(msg)
-    return AESGCM(key_bytes)
+        _fail(f"{label} must contain only ASCII characters", exc)
+    if len(raw) not in lengths:
+        _fail(f"{label} {length_msg}")
+    return raw
 
 
 def encrypt_bark_payload(cipher: AESGCM, parameters: Mapping[str, object]) -> tuple[str, str]:
@@ -526,8 +456,7 @@ def bark_error_reason(response: httpx.Response) -> tuple[str, bool]:
 def _validate_bark_response(response: httpx.Response) -> None:
     payload = response.json()
     if not isinstance(payload, dict) or type(payload.get("code")) is not int or payload["code"] != 200:  # noqa: PLR2004
-        msg = "Bark response does not confirm success"
-        raise ValueError(msg)
+        _fail("Bark response does not confirm success")
 
 
 class BarkPublisher:
@@ -546,19 +475,26 @@ class BarkPublisher:
         group: str = "weather-briefing",
     ) -> None:
         if not device_key:
-            msg = "Bark device key must not be empty"
-            raise ValueError(msg)
+            _fail("Bark device key must not be empty")
         if (encryption_key is None) != (encryption_iv is None):
-            msg = "Bark encryption key and IV must be configured together"
-            raise ValueError(msg)
+            _fail("Bark encryption key and IV must be configured together")
         if not group:
-            msg = "Bark group must not be empty"
-            raise ValueError(msg)
+            _fail("Bark group must not be empty")
         self._client = client
         self._url = f"{base_url.rstrip('/')}/push"
         self._device_key = device_key
         self._group = group
-        self._cipher = _bark_cipher(encryption_key, encryption_iv) if encryption_key and encryption_iv else None
+        self._cipher = (
+            AESGCM(
+                _ascii(
+                    encryption_key, "Bark encryption key", {16, 24, 32}, "must contain 16, 24, or 32 ASCII characters"
+                )
+            )
+            if encryption_key
+            and encryption_iv
+            and _ascii(encryption_iv, "Bark GCM IV", {12}, "must contain exactly 12 ASCII characters")
+            else None
+        )
         self._diagnostics = diagnostics
 
     async def publish(self, message: RenderedMessage, *, single_message: bool = False, silent: bool = False) -> None:
@@ -619,14 +555,11 @@ class DeliveryProvider:
         if self.single_message_limit is not None and (
             type(self.single_message_limit) is not int or self.single_message_limit <= 0
         ):
-            msg = "single_message_limit must be positive"
-            raise ValueError(msg)
+            _fail("single_message_limit must be positive")
         if type(self.briefing_max_messages) is not int or self.briefing_max_messages <= 0:
-            msg = "briefing_max_messages must be positive"
-            raise ValueError(msg)
+            _fail("briefing_max_messages must be positive")
         if self.briefing_max_messages > 1 and self.single_message_limit is None:
-            msg = "split briefings require a single_message_limit"
-            raise ValueError(msg)
+            _fail("split briefings require a single_message_limit")
 
     def briefing_limit(self, configured_limit: int) -> int:
         return self.briefing_target(configured_limit) * self.briefing_max_messages
@@ -648,10 +581,7 @@ class DeliveryProvider:
         return body_limit > 0 and len(split_plain_message(message.body, body_limit)) <= self.briefing_max_messages
 
     def render_briefing(
-        self,
-        result: BriefingResult,
-        reference_articles: tuple[Article, ...],
-        context: tuple[SourceDocument, ...],
+        self, result: BriefingResult, reference_articles: tuple[Article, ...], context: tuple[SourceDocument, ...]
     ) -> RenderedMessage:
         return render_briefing(self.format_mode, result, reference_articles, context)
 

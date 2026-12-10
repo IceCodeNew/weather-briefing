@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any
 import httpx
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Generator
 
 _LOGGER = logging.getLogger("weather_briefing.api_client")
 _API_CALL_EXT = "weather_briefing.api_call"
@@ -33,7 +33,7 @@ def api_call_extensions(provider: str, operation: str, *, response_error_handled
 
 
 @contextmanager
-def api_call_context(provider: str, operation: str) -> Iterator[None]:
+def api_call_context(provider: str, operation: str) -> Generator[None]:
     api_call_extensions(provider, operation)
     token = _CURRENT_API_CALL.set((provider, operation))
     try:

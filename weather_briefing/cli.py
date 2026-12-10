@@ -366,9 +366,8 @@ async def run_service_status() -> None:
             with SQLiteStateStore(settings.state_path) as state:
                 monitor = ServiceStatusMonitor(
                     service_status_providers(settings.service_status_providers, client),
-                    state.service_status,
+                    state,
                     deliveries,
-                    status_llm,
                     status_llm,
                     language=settings.service_status_language,
                 )

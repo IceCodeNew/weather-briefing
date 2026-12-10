@@ -5,7 +5,7 @@ import hashlib
 import logging
 import re
 from email.utils import parsedate_to_datetime
-from typing import TYPE_CHECKING, NoReturn, Protocol
+from typing import TYPE_CHECKING, NoReturn
 
 import feedparser
 import httpx
@@ -15,13 +15,14 @@ from bs4 import BeautifulSoup, Tag
 from .api_client import api_call_extensions
 from .llm import LLMError
 from .models import ServiceStatusMessage, ServiceStatusProviderName, ServiceStatusSnapshot, ServiceSurface
-from .notification_decision import NotificationDecisionModel, assess_service_status_notification
+from .notification_decision import assess_service_status_notification
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
     from .delivery import DeliveryProvider
-    from .persistence import SQLiteServiceStatusStore
+    from .llm import LazyServiceStatusLLM, LLMProvider
+    from .persistence import SQLiteStateStore
 
 _LOGGER = logging.getLogger("weather_briefing.service_status")
 _STATUS_PREFIX = re.compile(r"^status\s*:\s*", re.IGNORECASE)
@@ -69,14 +70,6 @@ class ServiceStatusError(RuntimeError):
     pass
 
 
-class ServiceStatusProvider(Protocol):
-    async def fetch(self) -> ServiceStatusSnapshot: ...
-
-
-class ServiceStatusTranslator(Protocol):
-    async def translate_service_status(self, title: str, body: str, target_language: str) -> tuple[str, str]: ...
-
-
 def _fail(msg: str, cause: Exception | None = None) -> NoReturn:
     if cause is not None:
         raise ServiceStatusError(msg) from cause
@@ -91,14 +84,11 @@ def _keyword_surface(name: str) -> ServiceSurface:
 
 
 def _set_surface(api: frozenset[str], web: frozenset[str]) -> Callable[[str], ServiceSurface]:
-    return lambda name: (
-        ServiceSurface.API if name in api else (ServiceSurface.WEB if name in web else ServiceSurface.OTHER)
-    )
+    return lambda n: ServiceSurface.API if n in api else (ServiceSurface.WEB if n in web else ServiceSurface.OTHER)
 
 
 def _entry_time(entry: feedparser.FeedParserDict, provider_name: str) -> pendulum.DateTime:
-    value = entry.get("published") or entry.get("updated")
-    if not isinstance(value, str) or not value.strip():
+    if not isinstance(value := entry.get("published") or entry.get("updated"), str) or not value.strip():
         _fail(f"{provider_name} status message has no publication time")
     try:
         parsed = parsedate_to_datetime(value)
@@ -111,8 +101,7 @@ def _entry_time(entry: feedparser.FeedParserDict, provider_name: str) -> pendulu
 
 def _parse_summary(summary: str, provider_name: str) -> tuple[str, str, tuple[str, ...]]:  # noqa: C901, PLR0912
     soup = BeautifulSoup(summary, "html.parser")
-    status_node = soup.find(["b", "strong"])
-    if not isinstance(status_node, Tag):
+    if not isinstance(status_node := soup.find(["b", "strong"]), Tag):
         _fail(f"{provider_name} status message has no status")
     status_text = status_node.get_text(" ", strip=True)
     inline = _STATUS_PREFIX.sub("", status_text).strip()
@@ -144,12 +133,11 @@ def _parse_summary(summary: str, provider_name: str) -> tuple[str, str, tuple[st
                     parts.append(text)
         if not parts and isinstance(container, Tag):
             for sib in container.next_siblings:
-                if not isinstance(sib, Tag):
-                    continue
-                if (text := sib.get_text(" ", strip=True)).casefold().startswith("affected components:"):
-                    break
-                if text:
-                    parts.append(text)
+                if isinstance(sib, Tag):
+                    if (text := sib.get_text(" ", strip=True)).casefold().startswith("affected components:"):
+                        break
+                    if text:
+                        parts.append(text)
         body = " ".join(parts).strip()
     else:
         if not isinstance(container, Tag):
@@ -192,21 +180,19 @@ class StatusFeedProvider:
         parsed = feedparser.parse(res.content)
         if parsed.bozo and not parsed.entries:
             _fail(f"{self._provider_name} status feed is invalid")
-        messages = tuple(self._parse_entry(e) for e in parsed.entries)
-        if not messages:
+        if not (messages := tuple(self._parse_entry(e) for e in parsed.entries)):
             _fail(f"{self._provider_name} status feed has no incident messages")
         return ServiceStatusSnapshot(
-            source_id=f"service-status:{self._provider_id}",
-            source_name=f"{self._provider_name} Status",
-            source_url=self._page_url,
-            observed_at=max(m.published_at for m in messages),
-            messages=messages,
+            f"service-status:{self._provider_id}",
+            f"{self._provider_name} Status",
+            self._page_url,
+            max(m.published_at for m in messages),
+            messages,
         )
 
     def _parse_entry(self, entry: feedparser.FeedParserDict) -> ServiceStatusMessage:
         def req(field: str) -> str:
-            val = entry.get(field)
-            if not isinstance(val, str) or not val.strip():
+            if not isinstance(val := entry.get(field), str) or not val.strip():
                 _fail(f"{self._provider_name} status message field {field} must be non-empty")
             return val.strip()
 
@@ -253,8 +239,7 @@ _PROVIDER_SPECS: dict[str, tuple[str, str, str, Callable[[str], ServiceSurface]]
 def service_status_providers(names: tuple[str, ...], client: httpx.AsyncClient) -> tuple[StatusFeedProvider, ...]:
     providers: list[StatusFeedProvider] = []
     for name in names:
-        spec = _PROVIDER_SPECS.get(name)
-        if spec is None:
+        if (spec := _PROVIDER_SPECS.get(name)) is None:
             msg = f"Unsupported service-status provider: {name}"
             raise ValueError(msg)
         pname, feed_url, page_url, classifier = spec
@@ -285,21 +270,19 @@ def official_message_matches(message: ServiceStatusMessage, target_language: str
 
 
 class ServiceStatusMonitor:
-    def __init__(  # noqa: PLR0913
+    def __init__(
         self,
-        providers: Sequence[ServiceStatusProvider],
-        state: SQLiteServiceStatusStore,
+        providers: Sequence[StatusFeedProvider],
+        state: SQLiteStateStore,
         deliveries: Sequence[tuple[str, DeliveryProvider]],
-        decision_provider: NotificationDecisionModel,
-        translator: ServiceStatusTranslator | None = None,
+        llm: LLMProvider | LazyServiceStatusLLM,
         *,
         language: str = "en",
     ) -> None:
         self._providers = tuple(providers)
         self._state = state
         self._deliveries = tuple(deliveries)
-        self._decision_provider = decision_provider
-        self._translator = translator
+        self._llm = llm
         self._language = language
 
     async def run(self, now: pendulum.DateTime) -> int:
@@ -332,10 +315,7 @@ class ServiceStatusMonitor:
         return published
 
     async def _process_message(
-        self,
-        snapshot: ServiceStatusSnapshot,
-        message: ServiceStatusMessage,
-        now: pendulum.DateTime,
+        self, snapshot: ServiceStatusSnapshot, message: ServiceStatusMessage, now: pendulum.DateTime
     ) -> bool:
         prev = self._state.service_status_message_state(snapshot.source_id, message.incident_id)
         if prev is not None and prev.handled_revision_id == message.revision_id:
@@ -347,7 +327,7 @@ class ServiceStatusMonitor:
         if prev is not None and prev.decided_revision_id == message.revision_id and prev.should_notify is not None:
             should_notify = prev.should_notify
         else:
-            should_notify = await assess_service_status_notification(self._decision_provider, snapshot, message, prev)
+            should_notify = await assess_service_status_notification(self._llm, snapshot, message, prev)
             self._state.mark_service_status_message_decided(
                 snapshot.source_id, message.incident_id, message.revision_id, should_notify=should_notify
             )
@@ -355,9 +335,9 @@ class ServiceStatusMonitor:
             self._state.mark_service_status_message_handled(snapshot.source_id, message, now)
             return False
         title, body = message.title, message.body
-        if self._translator is not None and not official_message_matches(message, self._language):
+        if not official_message_matches(message, self._language):
             try:
-                title, body = await self._translator.translate_service_status(title, body, self._language)
+                title, body = await self._llm.translate_service_status(title, body, self._language)
             except LLMError as exc:
                 _LOGGER.warning(
                     "Service-status translation failed; using the official original text error_type=%s",
