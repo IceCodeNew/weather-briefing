@@ -325,17 +325,22 @@ class AnyLLMStructuredProvider:
                 await _close_resource(resource)
 
 
+def _check_provider_caps(name: str, extra_headers: Mapping[str, str] | None) -> None:
+    if extra_headers and name in UNSUPPORTED_DEFAULT_HEADER_PROVIDERS:
+        _fail_val(f"Custom headers are not supported for any-llm provider: {name}")
+    if name in UNSUPPORTED_JSON_OBJECT_PROVIDERS:
+        _fail_val(f"any-llm provider does not support required JSON Object output: {name}")
+
+
 def validate_any_llm_provider(provider: str, *, extra_headers: Mapping[str, str] | None = None) -> str:
     if provider not in AnyLLM.get_supported_providers():
         _fail_val(f"Unsupported any-llm provider: {provider}")
+    _check_provider_caps(provider, extra_headers)
     cls = AnyLLM.get_provider_class(provider)
     canonical = cls.PROVIDER_NAME
     if not cls.SUPPORTS_COMPLETION:
         _fail_val(f"any-llm provider does not support completion: {canonical}")
-    if extra_headers and canonical in UNSUPPORTED_DEFAULT_HEADER_PROVIDERS:
-        _fail_val(f"Custom headers are not supported for any-llm provider: {canonical}")
-    if canonical in UNSUPPORTED_JSON_OBJECT_PROVIDERS:
-        _fail_val(f"any-llm provider does not support required JSON Object output: {canonical}")
+    _check_provider_caps(canonical, extra_headers)
     return canonical
 
 
