@@ -80,7 +80,11 @@ def weather_context_provider(  # noqa: C901, PLR0913
                 project_id=proj, credential_id=cred, private_key_base64=key, lifetime_seconds=ttl
             )
             return QWeatherProvider(
-                client, authenticator=auth, base_url=base, output_language=location.summary_language
+                client,
+                authenticator=auth,
+                base_url=base,
+                output_language=location.summary_language,
+                location_timezone=location.timezone,
             )
         if n == WeatherProviderName.OPEN_METEO:
             return OpenMeteoProvider(client, api_key=open_meteo_api_key)

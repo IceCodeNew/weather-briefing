@@ -10,7 +10,7 @@ import jwt
 
 from weather_briefing.i18n import localization_table, localized_labels, match_language
 from weather_briefing.models import AirQualitySnapshot, AirQualityTimeKind, WeatherContextSnapshot
-from weather_briefing.time_utils import parse_datetime_with_default_timezone
+from weather_briefing.time_utils import datetime_timezone_specifier, parse_datetime_with_default_timezone
 
 from .core import (
     WeatherContextError,
@@ -157,9 +157,11 @@ class QWeatherProvider:
         base_url: str,
         index_types: tuple[str, ...] | None = None,
         output_language: str = "zh-CN",
+        location_timezone: str | None = None,
     ) -> None:
         self._client, self._authenticator, self._base_url = client, authenticator, base_url
         self._output_language = match_language(output_language, _QWEATHER_LANGS, "zh-CN")
+        self._location_timezone = location_timezone
         self._api_language = _QWEATHER_LANGS[self._output_language]
         self._index_types = index_types or _DEFAULT_INDEX_TYPES
 
@@ -230,7 +232,9 @@ class QWeatherProvider:
             _fail(f"QWeather {operation} failed: {exc}")
         except (httpx.HTTPError, jwt.PyJWTError, KeyError, TypeError, ValueError) as exc:
             _fail(f"QWeather {operation} failed: {_safe_provider_error(exc)}")
-        air_quality = await self._fetch_air_quality(latitude, longitude, headers, source_url, forecast_index)
+        air_quality = await self._fetch_air_quality(
+            latitude, longitude, headers, source_url, forecast_date, observed_at
+        )
         return WeatherContextSnapshot(
             "weather:qweather",
             "QWeather",
@@ -282,11 +286,17 @@ class QWeatherProvider:
             _log_optional_failure("qweather", "lifestyle-indices", exc)
             return metadata, (), False
 
-    async def _fetch_air_quality(
-        self, latitude: float, longitude: float, headers: dict[str, str], source_url: str, forecast_index: int | None
+    async def _fetch_air_quality(  # noqa: PLR0913
+        self,
+        latitude: float,
+        longitude: float,
+        headers: dict[str, str],
+        source_url: str,
+        forecast_date: pendulum.Date | None,
+        observed_at: pendulum.DateTime,
     ) -> AirQualitySnapshot | None:
         try:
-            endpoint = "current" if forecast_index is None else "daily"
+            endpoint = "current" if forecast_date is None else "daily"
             payload = await self._get_json(
                 f"/airquality/v1/{endpoint}/{latitude:.2f}/{longitude:.2f}",
                 {"lang": self._api_language},
@@ -295,22 +305,32 @@ class QWeatherProvider:
                 "air-quality",
             )
             effective_at, time_kind = None, AirQualityTimeKind.OBSERVATION
-            if forecast_index is not None:
-                days = payload["days"]
-                if (
-                    not isinstance(days, list)
-                    or forecast_index >= len(days)
-                    or not _is_str_dict(day := days[forecast_index])
-                ):
-                    _val_fail("daily air-quality forecast is unavailable")
-                payload = day
-                effective_at = parse_datetime_with_default_timezone(
-                    str(payload["forecastStartTime"]),
-                    "Asia/Shanghai",
-                    context="QWeather air-quality forecast start time",
-                )
+            if forecast_date is not None:
+                payload, effective_at = self._forecast_air_day(payload, forecast_date, observed_at)
                 time_kind = AirQualityTimeKind.FORECAST
             return _air_quality(payload, source_url, effective_at, time_kind, self._output_language)
         except (httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
             _log_optional_failure("qweather", "air-quality", exc)
             return None
+
+    def _forecast_air_day(
+        self, payload: dict[str, object], forecast_date: pendulum.Date, observed_at: pendulum.DateTime
+    ) -> tuple[dict[str, object], pendulum.DateTime]:
+        days = payload.get("days")
+        if isinstance(days, list):
+            timezone = self._location_timezone or datetime_timezone_specifier(
+                observed_at, context="QWeather update time"
+            )
+            for day in days:
+                if not _is_str_dict(day) or not isinstance(start := day.get("forecastStartTime"), str):
+                    continue
+                try:
+                    at = parse_datetime_with_default_timezone(
+                        start, timezone, context="QWeather air-quality forecast start time"
+                    )
+                except ValueError:
+                    continue
+                if at.in_timezone(self._location_timezone or observed_at.timezone).date() == forecast_date:
+                    return day, at
+        msg = "daily air-quality forecast is unavailable for the requested date"
+        raise ValueError(msg)
