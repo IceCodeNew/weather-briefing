@@ -27,11 +27,11 @@
 
 - `models`、`time_utils`、`i18n`、`api_client` 和 `data` 提供领域数据模型、带时区时间解析、本地化表、隐私安全 HTTP 日志和随程序发布的提示词；
 - `persistence` 持有单个 `SQLiteStateStore`、限时诊断开关 `SQLiteRuntimeDiagnostics`、进程文件锁与日志配置；
-- `delivery` 统一纯文本、Telegram HTML 和 Bark 渲染、分块、可选 AES-GCM 加密与平台错误分类；
+- `delivery` 按推送厂商拆分：`delivery/core.py` 统一纯文本/HTML/Bark 渲染、分块发送和 `DeliveryProvider`，`delivery/telegram.py` 与 `delivery/bark.py` 各自隔离 Telegram HTML 分块/错误分类和 Bark AES-GCM 加密/响应校验；
 - `geocoding` 包含定位协议、名称匹配与降精度规则、Open-Meteo/Nominatim 适配器和 `CachedLocationResolver`；
 - `llm` 包含 Pydantic 结构化输出 schema、`AnyLLMStructuredProvider`、`FallbackLLMProvider`、`LazyServiceStatusLLM` 及 provider 兼容性校验；
 - `sources` 提供 HTML 正文清洗函数 `clean_html_content` 与带重试的 `RSSSource`；
-- `weather` 包含主天气与地区补充适配器（QWeather、Open-Meteo、AQICN、JMA、NEA）、路由规则、`CapabilityProviderSet` 和来源文档转换；
+- `weather` 按厂商拆分：`weather/core.py` 包含协议、路由规则、`CapabilityProviderSet` 和来源文档转换，`weather/open_meteo.py`、`weather/qweather.py` 和 `weather/regional.py`（AQICN、JMA、NEA）各自隔离对应厂商的请求与解析；
 - `history` 负责历史天气上下文的去重、基线保留、确定性压缩与字符/文档预算告警指纹；
 - `config` 在环境变量和私密 JSON 文件边界完成配置解析、校验与原地 inode 保留的地点回写；
 - `service_status` 通过声明式规格驱动官方状态页 feed 采集、服务面分类、通知判断、按需翻译和多平台投递；
