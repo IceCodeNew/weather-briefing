@@ -38,10 +38,7 @@ SYSTEM_PROMPT = resources.files("weather_briefing.data").joinpath("system_prompt
 
 
 async def _collect_rss_articles(
-    feeds: tuple[FeedConfig, ...],
-    source: RSSSource,
-    state: SQLiteStateStore,
-    now: pendulum.DateTime,
+    feeds: tuple[FeedConfig, ...], source: RSSSource, state: SQLiteStateStore, now: pendulum.DateTime
 ) -> tuple[Article, ...]:
     _LOGGER.debug("Fetching %d RSS feed(s)", len(feeds))
     results = await asyncio.gather(*(source.fetch(cfg) for cfg in feeds), return_exceptions=True)
@@ -98,10 +95,11 @@ async def _collect_weather_documents(
 ) -> tuple[SourceDocument, ...]:
     if provider is None:
         return ()
-    if isinstance(provider, CapabilityProviderSet):
-        snapshots = await provider.fetch_all(location.latitude, location.longitude, forecast_date=forecast_date)
-    else:
-        snapshots = (await fetch_weather_context(provider, location.latitude, location.longitude, forecast_date),)
+    snapshots = (
+        await provider.fetch_all(location.latitude, location.longitude, forecast_date=forecast_date)
+        if isinstance(provider, CapabilityProviderSet)
+        else (await fetch_weather_context(provider, location.latitude, location.longitude, forecast_date),)
+    )
     timed = tuple(item for snap in snapshots for item in _snapshot_docs_with_times(snap))
     if forecast_date is not None:
         return tuple(doc for doc, _ in timed)
@@ -122,25 +120,16 @@ async def _collect_weather_documents(
     return tuple(retained)
 
 
-def _serialize_article(article: Article) -> dict[str, object]:
+def _article_dict(a: Article) -> dict[str, object]:
     return {
-        "source_id": article.id,
-        "publisher": article.source_name,
-        "title": article.title,
-        "url": article.url,
-        "published_at": article.published_at.isoformat(),
-        "content": article.content,
-        "verbatim": article.is_verbatim,
+        "source_id": a.id,
+        "publisher": a.source_name,
+        "title": a.title,
+        "url": a.url,
+        "published_at": a.published_at.isoformat(),
+        "content": a.content,
+        "verbatim": a.is_verbatim,
     }
-
-
-def _required_advice_topics(kind: str, context: tuple[SourceDocument, ...]) -> tuple[AdviceTopic, ...]:
-    if kind != "forecast":
-        return ()
-    topics = [AdviceTopic.CLOTHING, AdviceTopic.DEHUMIDIFICATION, AdviceTopic.EXERCISE, AdviceTopic.MASK]
-    if any(doc.has_allergen_information for doc in context):
-        topics.append(AdviceTopic.ALLERGEN)
-    return tuple(topics)
 
 
 class BriefingService:
@@ -157,14 +146,10 @@ class BriefingService:
         ops_delivery: DeliveryProvider,
         weather_context_provider: WeatherContextProvider | CapabilityProviderSet | None = None,
     ) -> None:
-        self._settings = settings
-        self._location = location
-        self._state = state
-        self._rss_source = rss_source
+        self._settings, self._location, self._state, self._rss_source = settings, location, state, rss_source
         self._llm = llm
         self._notification_decisions = notification_decisions or llm
-        self._delivery = delivery
-        self._ops_delivery = ops_delivery
+        self._delivery, self._ops_delivery = delivery, ops_delivery
         self._weather_context_provider = weather_context_provider
 
     async def run(
@@ -182,11 +167,7 @@ class BriefingService:
             raise ValueError(msg)
         try:
             body = await self._run(
-                kind,
-                current_time,
-                forecast_date=forecast_date,
-                force_publish=force_publish,
-                silent=silent,
+                kind, current_time, forecast_date=forecast_date, force_publish=force_publish, silent=silent
             )
         except Exception as exc:
             exc.add_note("Briefing run failed")
@@ -210,10 +191,7 @@ class BriefingService:
             if not self._state.task_failure_requires_alert():
                 return
             if isinstance(exc, DeliveryError) and exc.channel_unavailable and self._ops_delivery is self._delivery:
-                _LOGGER.info(
-                    "Failure alert skipped reason=delivery-channel-unavailable original_reason=%s",
-                    exc.reason,
-                )
+                _LOGGER.info("Failure alert skipped reason=delivery-channel-unavailable original_reason=%s", exc.reason)
                 return
             await self._ops_delivery.publish_alert(
                 "Weather briefing task failed",
@@ -240,10 +218,14 @@ class BriefingService:
         today = now.in_timezone(self._settings.timezone).start_of("day")
         tomorrow, yesterday = today.add(days=1), today.subtract(days=1)
         todays = tuple(a for a in all_articles if today <= a.published_at < tomorrow)
+        feeds_by_id = {cfg.id: cfg for cfg in feeds}
         bootstrap_cands = tuple(
             a
             for a in all_articles
-            if kind == "forecast" and self._is_forecast_article(a) and yesterday <= a.published_at < today
+            if kind == "forecast"
+            and yesterday <= a.published_at < today
+            and (cfg := feeds_by_id.get(a.source_id)) is not None
+            and (a.is_verbatim or any(p in a.title for p in cfg.forecast_title_patterns))
         )
         deferred = self._state.pending_articles()
         deferred_ids = {a.id for a in deferred}
@@ -253,9 +235,8 @@ class BriefingService:
         unpublished = tuple({a.id: a for a in (*deferred, *new_articles, *bootstrap)}.values())
 
         context = await _collect_weather_documents(self._weather_context_provider, self._location, forecast_date)
-        hist_ctx = self._state.recent_context_documents(now, self._settings.history_hours)
         bounded = bounded_context_history(
-            hist_ctx,
+            self._state.recent_context_documents(now, self._settings.history_hours),
             max_documents=self._settings.llm_history_max_documents,
             max_characters=self._settings.llm_history_max_characters,
         )
@@ -271,25 +252,32 @@ class BriefingService:
         )
         source_articles = tuple({a.id: a for a in (*hist_articles, *unpublished)}.values())
         active_warning_ids = {w.id for w in active_warnings}
-        advice_topics = _required_advice_topics(kind, context)
+        advice_topics = (
+            (AdviceTopic.CLOTHING, AdviceTopic.DEHUMIDIFICATION, AdviceTopic.EXERCISE, AdviceTopic.MASK)
+            + ((AdviceTopic.ALLERGEN,) if any(d.has_allergen_information for d in context) else ())
+            if kind == "forecast"
+            else ()
+        )
         briefing_limit = self._delivery.briefing_limit(self._settings.briefing_max_characters)
-        location_scope = {"full_name": self._location.name}
-        if self._location.administrative_area:
-            location_scope["administrative_area"] = self._location.administrative_area
-        if self._location.country_code:
-            location_scope["country_code"] = self._location.country_code
+        recent_briefings = self._state.recent_briefings(now, self._settings.history_hours)
         payload: dict[str, object] = {
             "mode": kind,
             "output_language": self._location.summary_language,
             "now": now.isoformat(),
             "forecast_date": str(forecast_date or today.date()),
             "region": self._location.name,
-            "location_scope": location_scope,
-            "new_articles": [_serialize_article(a) for a in new_articles],
-            "deferred_articles": [_serialize_article(a) for a in deferred],
-            "historical_articles": [
-                _serialize_article(a) for a in hist_articles if kind == "forecast" or a.is_verbatim
-            ],
+            "location_scope": {
+                "full_name": self._location.name,
+                **(
+                    {"administrative_area": self._location.administrative_area}
+                    if self._location.administrative_area
+                    else {}
+                ),
+                **({"country_code": self._location.country_code} if self._location.country_code else {}),
+            },
+            "new_articles": [_article_dict(a) for a in new_articles],
+            "deferred_articles": [_article_dict(a) for a in deferred],
+            "historical_articles": [_article_dict(a) for a in hist_articles if kind == "forecast" or a.is_verbatim],
             "context_documents": [
                 {"source_id": d.id, "name": d.name, "url": d.url, "language": d.language, "content": d.content}
                 for d in context
@@ -301,7 +289,7 @@ class BriefingService:
                     "published_at": b.published_at.in_timezone(self._settings.timezone).isoformat(),
                     "body": b.body,
                 }
-                for b in self._state.recent_briefings(now, self._settings.history_hours)
+                for b in recent_briefings
             ],
             "currently_active_warnings": [
                 {
@@ -333,8 +321,7 @@ class BriefingService:
             if kind == "briefing" and candidate.advice:
                 msg = "briefing must not repeat lifestyle advice"
                 raise LLMError(msg)
-            missing = set(advice_topics) - {item.topic for item in candidate.advice}
-            if missing:
+            if missing := set(advice_topics) - {item.topic for item in candidate.advice}:
                 msg = f"forecast advice is missing required topics: {', '.join(sorted(t.value for t in missing))}"
                 raise LLMError(msg)
             if any(
@@ -350,18 +337,10 @@ class BriefingService:
                 )
                 raise LLMError(msg)
 
-        result = await self._summarize_validated(
-            payload,
-            now,
-            valid_sids,
-            active_warning_ids,
-            validate_candidate,
-        )
-        unknown_resolved = set(result.resolved_warning_ids) - active_warning_ids
-        if unknown_resolved:
+        result = await self._summarize_validated(payload, now, valid_sids, active_warning_ids, validate_candidate)
+        if unknown_resolved := set(result.resolved_warning_ids) - active_warning_ids:
             _LOGGER.warning(
-                "Ignoring %d distinct resolved warning ID(s) that are not currently active",
-                len(unknown_resolved),
+                "Ignoring %d distinct resolved warning ID(s) that are not currently active", len(unknown_resolved)
             )
             filtered = tuple(wid for wid in result.resolved_warning_ids if wid in active_warning_ids)
             result = replace(
@@ -372,29 +351,38 @@ class BriefingService:
         if kind == "forecast" or (force_publish and not silent):
             should_notify = True
         else:
-            prev = next(
-                (
-                    b
-                    for b in reversed(self._state.recent_briefings(now, self._settings.history_hours))
-                    if b.kind == "briefing"
-                ),
-                None,
-            )
+            prev = next((b for b in reversed(recent_briefings) if b.kind == "briefing"), None)
             should_notify = await assess_weather_notification(
-                self._notification_decisions,
-                payload,
-                result,
-                prev.notification_payload if prev is not None else None,
+                self._notification_decisions, payload, result, prev.notification_payload if prev is not None else None
             )
         if kind == "briefing" and not should_notify and not force_publish:
             _LOGGER.info("Briefing skipped: notification policy returned should_notify=False")
-            self._commit(kind, now, unpublished, context, result, body=None, verbatim_silent=False)
+            self._state.commit_result(
+                kind=kind,
+                body=None,
+                articles=unpublished,
+                context_documents=context,
+                active_warnings=result.active_warnings,
+                resolved_warning_ids=result.resolved_warning_ids,
+                recorded_at=now,
+                verbatim_silent=False,
+            )
             return None
 
         message = self._delivery.render_briefing(result, source_articles, ref_context)
         publish_silently = silent and kind == "briefing" and not should_notify
         await self._delivery.publish_briefing(message, silent=publish_silently)
-        self._commit(kind, now, unpublished, context, result, body=message.body, verbatim_silent=publish_silently)
+        self._state.commit_result(
+            kind=kind,
+            body=message.body,
+            articles=unpublished,
+            context_documents=context,
+            active_warnings=result.active_warnings,
+            resolved_warning_ids=result.resolved_warning_ids,
+            recorded_at=now,
+            verbatim_silent=publish_silently,
+            notification_payload=result.raw_payload,
+        )
         await self._deliver_pending_verbatim()
         return message.body
 
@@ -406,9 +394,8 @@ class BriefingService:
         active_warning_ids: set[str],
         validator: Callable[[BriefingResult], None],
     ) -> BriefingResult:
-        instructions = SYSTEM_PROMPT
+        instructions, last_error = SYSTEM_PROMPT, None
         current_payload: dict[str, object] = payload
-        last_error: LLMError | None = None
         max_attempts = self._settings.llm_max_attempts
         for attempt in range(max_attempts):
             raw: dict[str, object] | None = None
@@ -439,16 +426,14 @@ class BriefingService:
 
     async def _check_rss_health(self, feeds: tuple[FeedConfig, ...], now: pendulum.DateTime) -> None:
         feed_ids = tuple(cfg.id for cfg in feeds)
-        failed = self._state.rss_sources_requiring_failure_alert(feed_ids, self._settings.rss_failure_threshold)
-        if failed:
+        if failed := self._state.rss_sources_requiring_failure_alert(feed_ids, self._settings.rss_failure_threshold):
             await self._try_alert(
                 "Weather RSS sources repeatedly failed",
                 f"The following RSS sources failed for at least {self._settings.rss_failure_threshold} "
                 f"consecutive scheduled runs: {', '.join(failed)}",
                 lambda: self._state.mark_rss_failure_alerted(tuple(failed), now),
             )
-        stale = self._state.stale_sources_requiring_alert(feed_ids, now, self._settings.rss_stale_hours)
-        if stale:
+        if stale := self._state.stale_sources_requiring_alert(feed_ids, now, self._settings.rss_stale_hours):
             _LOGGER.warning("Stale RSS source(s): %s", ", ".join(stale))
             await self._try_alert(
                 "Weather RSS sources have not updated",
@@ -476,29 +461,24 @@ class BriefingService:
             )
 
     async def _publish_context_budget_alert(
-        self,
-        overflows: tuple[HistoricalContextOverflow, ...],
-        now: pendulum.DateTime,
+        self, overflows: tuple[HistoricalContextOverflow, ...], now: pendulum.DateTime
     ) -> None:
         fingerprints = context_budget_fingerprints(overflows)
         try:
-            source_ids = self._state.context_budget_sources_requiring_alert(fingerprints)
-            if not source_ids:
+            if not (source_ids := self._state.context_budget_sources_requiring_alert(fingerprints)):
                 return
             alerted = set(source_ids)
-            doc_ov = [o for o in overflows if o.source_id in alerted and o.reason == "document_limit"]
-            char_ov = [o for o in overflows if o.source_id in alerted and o.reason == "character_limit"]
-            details = []
-            if doc_ov:
-                details.append(
-                    f"document limit ({self._settings.llm_history_max_documents}): "
-                    + ", ".join(f"{o.source_id} ({o.role})" for o in doc_ov)
+            details = [
+                f"{label}: " + ", ".join(f"{o.source_id} ({o.role})" for o in matched)
+                for reason, label in (
+                    ("document_limit", f"document limit ({self._settings.llm_history_max_documents})"),
+                    (
+                        "character_limit",
+                        f"character limit ({self._settings.llm_history_max_characters}) after deterministic compaction",
+                    ),
                 )
-            if char_ov:
-                details.append(
-                    f"character limit ({self._settings.llm_history_max_characters}) after deterministic compaction: "
-                    + ", ".join(f"{o.source_id} ({o.role})" for o in char_ov)
-                )
+                if (matched := [o for o in overflows if o.source_id in alerted and o.reason == reason])
+            ]
             await self._ops_delivery.publish_alert(
                 "Weather history exceeds configured input limits",
                 "Mandatory weather history was omitted by the configured " + "; ".join(details) + ".",
@@ -506,39 +486,3 @@ class BriefingService:
             self._state.mark_context_budget_alerted({sid: fingerprints[sid] for sid in source_ids}, now)
         except Exception:
             _LOGGER.exception("Failed to publish or record context budget alert")
-
-    def _commit(  # noqa: PLR0913
-        self,
-        kind: str,
-        now: pendulum.DateTime,
-        unpublished: tuple[Article, ...],
-        context: tuple[SourceDocument, ...],
-        result: BriefingResult,
-        *,
-        body: str | None,
-        verbatim_silent: bool,
-    ) -> None:
-        self._state.commit_result(
-            kind=kind,
-            body=body,
-            articles=unpublished,
-            context_documents=context,
-            active_warnings=result.active_warnings,
-            resolved_warning_ids=result.resolved_warning_ids,
-            recorded_at=now,
-            verbatim_silent=verbatim_silent,
-            notification_payload=result.raw_payload if body is not None else None,
-        )
-
-    def _is_forecast_article(self, article: Article) -> bool:
-        feed = next(
-            (
-                cfg
-                for cfg in self._settings.feeds
-                if cfg.id == article.source_id and (not cfg.location_ids or self._location.id in cfg.location_ids)
-            ),
-            None,
-        )
-        return feed is not None and (
-            article.is_verbatim or any(p in article.title for p in feed.forecast_title_patterns)
-        )

@@ -459,7 +459,6 @@ class Settings:
     locations: tuple[LocationSpec, ...]
     geocoding_api_key: str | None
     geocoding_cache_path: Path
-    rss_sources_path: Path
     feeds: tuple[FeedConfig, ...]
     weather_briefings_enabled: bool
     weather_providers: tuple[str, ...] | None
@@ -609,7 +608,6 @@ class Settings:
             locations=locations,
             geocoding_api_key=_opt_env("GEOCODING_API_KEY"),
             geocoding_cache_path=_env_path("GEOCODING_CACHE_PATH", "state/geocoding.json"),
-            rss_sources_path=rss_sources_path,
             feeds=feeds,
             weather_briefings_enabled=weather_enabled,
             weather_providers=weather_provs,

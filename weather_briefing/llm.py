@@ -4,7 +4,7 @@ import asyncio
 import json
 import logging
 from inspect import isawaitable
-from typing import TYPE_CHECKING, Annotated, Any, Literal, Protocol, TypeAlias, TypeVar
+from typing import TYPE_CHECKING, Annotated, Any, Literal, NoReturn, Protocol, TypeAlias, TypeVar
 
 from any_llm import AnyLLM
 from any_llm.exceptions import AnyLLMError, LengthFinishReasonError
@@ -87,15 +87,22 @@ class LLMProvider(Protocol):
     async def aclose(self) -> None: ...
 
 
+def _fail_req(msg: str, cause: Exception | None = None) -> NoReturn:
+    if cause is not None:
+        raise LLMRequestError(msg) from cause
+    raise LLMRequestError(msg)
+
+
+def _fail_val(msg: str) -> NoReturn:
+    raise ValueError(msg)
+
+
 def serialize_llm_payload(payload: object) -> str:
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
 
 def _non_empty(value: str) -> str:
-    if not value.strip():
-        msg = "must not be empty"
-        raise ValueError(msg)
-    return value
+    return value if value.strip() else _fail_val("must not be empty")
 
 
 NonEmptyString: TypeAlias = Annotated[str, AfterValidator(_non_empty)]
@@ -150,23 +157,18 @@ _REQUEST_OPTIONS: dict[type[BaseModel], tuple[float, int | None, str]] = {
 
 
 def _schema_error(exc: ValidationError) -> LLMError:
-    loc = ".".join(str(part) for part in exc.errors()[0]["loc"])
-    return LLMError(f"LLM response schema validation failed at {loc}")
+    return LLMError(f"LLM response schema validation failed at {'.'.join(str(p) for p in exc.errors()[0]['loc'])}")
 
 
 def decode_response(response: object, model_cls: type[_ModelT]) -> _ModelT:
-    choices = getattr(response, "choices", None)
-    if not isinstance(choices, list) or not choices:
-        msg = "LLM returned no completion choices"
-        raise LLMRequestError(msg)
+    if not isinstance(choices := getattr(response, "choices", None), list) or not choices:
+        _fail_req("LLM returned no completion choices")
     if (message := getattr(choices[0], "message", None)) is None:
-        msg = "LLM completion choice is missing a message"
-        raise LLMRequestError(msg)
+        _fail_req("LLM completion choice is missing a message")
     if isinstance(parsed := getattr(message, "parsed", None), model_cls):
         return parsed
     if not isinstance(content := getattr(message, "content", None), str) or not content.strip():
-        msg = "LLM returned empty JSON content"
-        raise LLMRequestError(msg)
+        _fail_req("LLM returned empty JSON content")
     try:
         return model_cls.model_validate_json(content)
     except ValidationError as exc:
@@ -187,31 +189,29 @@ def parse_result(payload: Mapping[str, Any], now: pendulum.DateTime, valid_sourc
         return tuple(sids)
 
     return BriefingResult(
-        headline=structured.headline,
-        headline_source_ids=cited(structured.headline_source_ids),
-        conclusions=tuple(Conclusion(v.text, cited(v.source_ids)) for v in structured.conclusions),
-        active_warnings=tuple(
+        structured.headline,
+        cited(structured.headline_source_ids),
+        tuple(Conclusion(v.text, cited(v.source_ids)) for v in structured.conclusions),
+        tuple(
             WeatherWarning(v.id, v.title, v.status, v.detail, cited(v.source_ids), now)
             for v in structured.active_warnings
         ),
-        resolved_warning_ids=tuple(structured.resolved_warning_ids),
-        advice=tuple(Advice(AdviceTopic(v.topic), v.text, cited(v.source_ids)) for v in structured.advice),
-        disaster_tracking=tuple(Conclusion(v.text, cited(v.source_ids)) for v in structured.disaster_tracking),
+        tuple(structured.resolved_warning_ids),
+        tuple(Advice(AdviceTopic(v.topic), v.text, cited(v.source_ids)) for v in structured.advice),
+        tuple(Conclusion(v.text, cited(v.source_ids)) for v in structured.disaster_tracking),
         raw_payload=structured.model_dump(mode="json"),
     )
 
 
 def structured_output_request(
-    messages: list[dict[str, str]],
-    response_format: type[BaseModel],
+    messages: list[dict[str, str]], response_format: type[BaseModel]
 ) -> tuple[list[dict[str, str]], dict[str, object]]:
     if (
         not messages
         or messages[-1].get("role") != "user"
         or not isinstance(content := messages[-1].get("content"), str)
     ):
-        msg = "JSON Object structured output requires a final user message with string content"
-        raise ValueError(msg)
+        _fail_val("JSON Object structured output requires a final user message with string content")
     schema = json.dumps(response_format.model_json_schema(), ensure_ascii=False, separators=(",", ":"))
     suffix = (
         f"\n\nReturn only a JSON object matching this JSON Schema exactly. Do not wrap it in Markdown fences.\n{schema}"
@@ -248,13 +248,9 @@ class AnyLLMStructuredProvider:
         owns_client: bool = False,
         normalize_completion_errors: bool = False,
     ) -> None:
-        self._client = client
-        self._provider = provider
-        self._model = model
-        self._max_output_tokens = max_output_tokens
-        self._diagnostics = diagnostics
-        self._owns_client = owns_client
-        self._normalize_completion_errors = normalize_completion_errors
+        self._client, self._provider, self._model = client, provider, model
+        self._max_output_tokens, self._diagnostics = max_output_tokens, diagnostics
+        self._owns_client, self._normalize_completion_errors = owns_client, normalize_completion_errors
 
     def _sensitive_enabled(self) -> bool:
         if self._diagnostics is None or not _LOGGER.isEnabledFor(logging.DEBUG):
@@ -300,12 +296,10 @@ class AnyLLMStructuredProvider:
         except ValidationError:
             raise
         except AnyLLMError as exc:
-            msg = f"{label} request failed"
-            raise LLMRequestError(msg) from exc
+            _fail_req(f"{label} request failed", exc)
         except Exception as exc:
             if self._normalize_completion_errors:
-                msg = f"{label} request failed"
-                raise LLMRequestError(msg) from exc
+                _fail_req(f"{label} request failed", exc)
             raise
         return decode_response(response, model_cls)
 
@@ -340,8 +334,7 @@ class AnyLLMStructuredProvider:
 
     async def translate_service_status(self, title: str, body: str, target_language: str) -> tuple[str, str]:
         if (lang_name := _TRANSLATION_LANGUAGES.get(target_language)) is None:
-            msg = f"Unsupported service-status translation language: {target_language}"
-            raise ValueError(msg)
+            _fail_val(f"Unsupported service-status translation language: {target_language}")
         prompt = (
             f"Translate the official service-incident explanation into concise {lang_name}. "
             "Preserve product names, incident facts, status, times, and technical terms. "
@@ -375,14 +368,11 @@ def create_any_llm_provider(  # noqa: PLR0913
     cls = AnyLLM.get_provider_class(provider)
     canonical = cls.PROVIDER_NAME
     if not cls.SUPPORTS_COMPLETION:
-        msg = f"any-llm provider does not support completion: {canonical}"
-        raise ValueError(msg)
+        _fail_val(f"any-llm provider does not support completion: {canonical}")
     if extra_headers and canonical in UNSUPPORTED_DEFAULT_HEADER_PROVIDERS:
-        msg = f"Custom headers are not supported for any-llm provider: {canonical}"
-        raise ValueError(msg)
+        _fail_val(f"Custom headers are not supported for any-llm provider: {canonical}")
     if canonical in UNSUPPORTED_JSON_OBJECT_PROVIDERS:
-        msg = f"any-llm provider does not support required JSON Object output: {canonical}"
-        raise ValueError(msg)
+        _fail_val(f"any-llm provider does not support required JSON Object output: {canonical}")
     kwargs: dict[str, Any] = {
         "api_key": api_key,
         "api_base": api_base,
@@ -405,8 +395,7 @@ class FallbackLLMProvider:
     def __init__(self, primary: LLMProvider, fallback: LLMProvider, *, primary_name: str, fallback_name: str) -> None:
         self._primary, self._fallback = primary, fallback
         self._primary_name, self._fallback_name = primary_name, fallback_name
-        self._using_fallback = False
-        self._lock = asyncio.Lock()
+        self._using_fallback, self._lock = False, asyncio.Lock()
 
     async def _call(self, op: str, fn: Callable[[LLMProvider], Awaitable[_ResultT]]) -> _ResultT:
         if self._using_fallback:
@@ -460,8 +449,7 @@ class FallbackLLMProvider:
 
 class LazyServiceStatusLLM:
     def __init__(self, factory: Callable[[], Awaitable[LLMProvider]]) -> None:
-        self._factory = factory
-        self._provider: LLMProvider | None = None
+        self._factory, self._provider = factory, None
 
     async def _get(self) -> LLMProvider:
         if self._provider is None:
