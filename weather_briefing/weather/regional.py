@@ -52,7 +52,9 @@ class AQICNProvider:
             data = payload["data"]
             aqi = int(data["aqi"])
             pm25_val = data.get("iaqi", {}).get("pm25", {}).get("v")
+            pm25_aqi = round(float(pm25_val)) if pm25_val is not None else None
             city = data["city"]
+            city_name, city_url = str(city.get("name", "AQICN")), str(city["url"])
             observed_at = None
             if (
                 isinstance(t := data.get("time"), dict)
@@ -65,19 +67,19 @@ class AQICNProvider:
                 )
         except AirQualityError:
             raise
-        except (httpx.HTTPError, KeyError, TypeError, ValueError):
+        except (httpx.HTTPError, AttributeError, KeyError, OverflowError, TypeError, ValueError):
             msg = "AQICN request or response validation failed"
             raise AirQualityError(msg) from None
         category, guidance = health_guidance(aqi)
         return AirQualitySnapshot(
             "air-quality:aqicn",
-            str(city.get("name", "AQICN")),
-            str(city["url"]),
+            city_name,
+            city_url,
             observed_at,
             AirQualityTimeKind.OBSERVATION,
             str(aqi),
             "US EPA",
-            round(float(pm25_val)) if pm25_val is not None else None,
+            pm25_aqi,
             None,
             None,
             category,

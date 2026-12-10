@@ -116,7 +116,7 @@ class AirQualityFallbackProvider(Protocol):
 
 
 def _fail(msg: str) -> NoReturn:
-    raise WeatherContextError(msg)
+    raise WeatherContextError(msg) from None
 
 
 def _resp_fail(msg: str) -> NoReturn:
@@ -124,7 +124,7 @@ def _resp_fail(msg: str) -> NoReturn:
 
 
 def _val_fail(msg: str) -> NoReturn:
-    raise ValueError(msg)
+    raise ValueError(msg) from None
 
 
 def validate_weather_provider_order(providers: tuple[str, ...]) -> None:

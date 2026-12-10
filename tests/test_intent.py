@@ -711,7 +711,6 @@ async def test_intent_service_status_baseline_gating_translation_and_partial_ret
 async def test_intent_privacy_logs_and_timed_diagnostics_cli(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
-    caplog: pytest.LogCaptureFixture,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     _write_json(
@@ -745,10 +744,11 @@ async def test_intent_privacy_logs_and_timed_diagnostics_cli(
         ),
     )
 
-    with caplog.at_level(logging.INFO, logger="weather_briefing"):
-        await cli.run("forecast", enforce_window=False, at="2026-06-15T08:00:00+08:00", run_now=True)
+    monkeypatch.setattr(logging.getLogger("weather_briefing"), "handlers", [])
+    await cli.run("forecast", enforce_window=False, at="2026-06-15T08:00:00+08:00", run_now=True)
 
-    joined_logs = "\n".join(record.getMessage() for record in caplog.records)
+    joined_logs = capsys.readouterr().err
+    assert "Telegram delivery prepared" in joined_logs
     for secret in ("SUPER_SECRET_BOT_TOKEN", "555444333", "31.234567", "121.567891", "Warm and mostly clear today"):
         assert secret not in joined_logs
 
@@ -1178,3 +1178,19 @@ async def test_intent_operational_alerts_for_rss_failures_stale_feeds_and_servic
     monkeypatch.setenv("SERVICE_STATUS_PROVIDERS", "openai")
     monkeypatch.setenv("SERVICE_STATUS_PUBLISHERS", "telegram")
     await cli.run_service_status()
+
+
+def test_failed_weather_request_keeps_credentials_out_of_cli_logs(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _base_env(monkeypatch, tmp_path, {"OPEN_METEO_API_KEY": "test-weather-key"})
+    _write_json(tmp_path / "locations.json", [{"id": "test", "name": "Test", "latitude": 0, "longitude": 0}])
+    _patch_network_and_llm(monkeypatch, lambda _: httpx.Response(503), lambda *_a, **_kw: _FakeAnyLLMClient(None))
+    monkeypatch.setattr("sys.argv", ["weather-briefing", "run", "forecast", "--run-now"])
+    monkeypatch.setattr(logging.getLogger("weather_briefing"), "handlers", [])
+    with pytest.raises(SystemExit) as error:
+        cli.main()
+    assert error.value.code == 1
+    logs = capsys.readouterr().err
+    assert "Open-Meteo weather forecast failed: HTTP 503" in logs
+    assert "test-weather-key" not in logs
