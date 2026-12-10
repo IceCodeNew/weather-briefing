@@ -643,7 +643,7 @@ async def test_intent_service_status_baseline_gating_translation_and_partial_ret
         tmp_path,
         {
             "SERVICE_STATUS_PROVIDERS": "openai",
-            "SERVICE_STATUS_PUBLISHERS": "telegram,bark",
+            "SERVICE_STATUS_PUBLISHERS": "bark,telegram",
             "SERVICE_STATUS_LANGUAGE": "zh-CN",
             "TELEGRAM_BOT_TOKEN": "123:tg-secret",
             "TELEGRAM_CHAT_ID": "999",
@@ -695,13 +695,11 @@ async def test_intent_service_status_baseline_gating_translation_and_partial_ret
 
     _patch_network_and_llm(monkeypatch, handle_http, lambda *_a, **_kw: _FakeAnyLLMClient(handle_llm))
 
-    # First run: old resolved incident is baselined (never sent); live incident sent to Telegram, fails on Bark.
     await cli.run_service_status()
     assert len(tg_sent) == 1
     assert "API 错误上升" in str(tg_sent[0]["text"])
     assert bark_sent == []
 
-    # Second run: Bark succeeds; Telegram is NOT duplicated.
     bark_should_fail = False
     await cli.run_service_status()
     assert len(tg_sent) == 1

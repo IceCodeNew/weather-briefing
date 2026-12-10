@@ -343,12 +343,24 @@ class ServiceStatusMonitor:
         delivered = self._state.service_status_delivered_publishers(
             snapshot.source_id, message.incident_id, message.revision_id
         )
+        all_delivered = True
         for pub_id, delivery in self._deliveries:
             if pub_id in delivered:
                 continue
-            await delivery.publish_alert(title, f"{body}\n\n{message.url}")
+            try:
+                await delivery.publish_alert(title, f"{body}\n\n{message.url}")
+            except Exception as exc:  # noqa: BLE001
+                _LOGGER.warning(
+                    "Service-status delivery failed source=%s publisher=%s error_type=%s",
+                    snapshot.source_id,
+                    pub_id,
+                    type(exc).__name__,
+                )
+                all_delivered = False
+                continue
             self._state.mark_service_status_message_delivered(
                 snapshot.source_id, message.incident_id, message.revision_id, pub_id, now
             )
-        self._state.mark_service_status_message_handled(snapshot.source_id, message, now)
-        return True
+        if all_delivered:
+            self._state.mark_service_status_message_handled(snapshot.source_id, message, now)
+        return all_delivered
