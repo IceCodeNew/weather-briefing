@@ -216,11 +216,6 @@ class _SQLiteBase:
         self._conn.commit()
         return cur
 
-    def _exec_one(self, sql: str, params: tuple[object, ...] = ()) -> sqlite3.Row:
-        row = self._conn.execute(sql, params).fetchone()
-        self._conn.commit()
-        return row
-
 
 class SQLiteStateStore(_SQLiteBase):
     def __init__(self, path: Path) -> None:
@@ -495,12 +490,8 @@ class SQLiteStateStore(_SQLiteBase):
                 (ts_str, *source_ids),
             )
 
-    def record_failure(self) -> int:
-        row = self._exec_one(
-            "UPDATE task_health SET consecutive_failures = consecutive_failures + 1 "
-            "WHERE singleton = 1 RETURNING consecutive_failures"
-        )
-        return int(row["consecutive_failures"])
+    def record_failure(self) -> None:
+        self._exec("UPDATE task_health SET consecutive_failures = consecutive_failures + 1 WHERE singleton = 1")
 
     def task_failure_requires_alert(self) -> bool:
         return self._conn.execute("SELECT 1 FROM task_failure_alert WHERE singleton = 1").fetchone() is None
