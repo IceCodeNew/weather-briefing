@@ -1,0 +1,598 @@
+from __future__ import annotations
+
+import json
+import os
+import re
+from dataclasses import dataclass
+from pathlib import Path
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any, NoReturn
+from urllib.parse import urlsplit
+
+import pendulum
+from apscheduler.triggers.cron import CronTrigger
+from soupsieve import SelectorSyntaxError
+from soupsieve import compile as compile_selector
+
+from .delivery.bark import (
+    BARK_BASE_URL,
+    BARK_DEFAULT_LLM_MAX_OUTPUT_TOKENS,
+    BARK_MAX_MESSAGE_LENGTH,
+    validate_bark_ascii,
+)
+from .i18n import normalize_language_tag
+from .llm import validate_any_llm_provider
+from .models import (
+    FeedConfig,
+    LocationSpec,
+    PublisherName,
+    ServiceStatusProviderName,
+    WeatherProviderName,
+    normalize_jma_office_code,
+)
+from .weather.core import validate_weather_provider_order
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Mapping
+
+    from .models import ResolvedLocation
+
+_HEADER_NAME = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
+_SERVICE_STATUS_LANGUAGES = frozenset({"en", "ja", "zh-CN"})
+_DEFAULT_LLM_MAX_OUTPUT_TOKENS = 8192
+
+
+class ConfigurationError(ValueError):
+    pass
+
+
+class _JSONObject(list[tuple[str, object]]):
+    pass
+
+
+def _fail(msg: str, cause: Exception | None = None) -> NoReturn:
+    if cause is not None:
+        raise ConfigurationError(msg) from cause
+    raise ConfigurationError(msg)
+
+
+def clean_env(value: str | None) -> str | None:
+    if value is None:
+        return None
+    value = value.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":  # noqa: PLR2004
+        return value[1:-1]
+    return value
+
+
+def _env(name: str, default: str = "") -> str:
+    return clean_env(os.getenv(name, default)) or ""
+
+
+def _opt_env(name: str) -> str | None:
+    return clean_env(os.getenv(name)) or None
+
+
+def _env_int(name: str, default: int, *, min_value: int | None = None, max_value: int | None = None) -> int:
+    try:
+        value = int(_env(name, str(default)))
+    except ValueError as exc:
+        _fail(f"{name} must be an integer", exc)
+    if min_value == 1 and value <= 0:
+        _fail(f"{name} must be greater than zero")
+    if min_value is not None and max_value is not None and not min_value <= value <= max_value:
+        _fail(
+            f"{name} cannot exceed {max_value}"
+            if min_value == 1
+            else f"{name} must be between {min_value} and {max_value}"
+        )
+    return value
+
+
+def _env_float(name: str, default: float, *, positive: bool = False) -> float:
+    try:
+        value = float(_env(name, str(default)))
+    except ValueError as exc:
+        _fail(f"{name} must be a number", exc)
+    if positive and value <= 0:
+        _fail(f"{name} must be greater than zero")
+    return value
+
+
+def _env_bool(name: str, *, default: bool) -> bool:
+    value = _env(name, str(default)).strip().casefold()
+    if value in {"1", "true", "yes"}:
+        return True
+    if value in {"0", "false", "no", ""}:
+        return False
+    _fail(f"{name} must be one of: true, false, 1, 0, yes, no")
+
+
+def _env_cron(name: str, default: str, *, hour_only: bool) -> str:
+    if not (value := _env(name, default)):
+        _fail(f"{name} must not be empty")
+    try:
+        CronTrigger(hour=value) if hour_only else CronTrigger.from_crontab(value)
+    except ValueError as exc:
+        kind = "APScheduler hour expression" if hour_only else "five-field cron expression"
+        _fail(f"{name} must be a valid {kind}", exc)
+    return value
+
+
+def _env_path(name: str, default: str) -> Path:
+    if not (value := _env(name, default)):
+        _fail(f"{name} must not be empty")
+    return Path(value)
+
+
+def state_path_from_env() -> Path:
+    return _env_path("BRIEFING_STATE_PATH", "state/weather.sqlite3")
+
+
+def _env_csv(  # noqa: PLR0913
+    name: str,
+    raw: str,
+    allowed: frozenset[str],
+    *,
+    label: str,
+    allow_empty: bool = False,
+    reject_blank: bool = True,
+    reject_dups: bool = True,
+) -> tuple[str, ...]:
+    if not raw:
+        return () if allow_empty else _fail(f"{name} cannot be empty")
+    items = tuple(p.strip() for p in raw.split(",") if reject_blank or p.strip())
+    if not items or not any(items):
+        _fail(f"{name} cannot be empty")
+    if reject_blank and any(not item for item in items):
+        _fail(f"{name} cannot contain empty entries")
+    if unsupported := sorted(set(items) - allowed):
+        _fail(f"{name} contains unsupported {label}: {', '.join(unsupported)}")
+    if reject_dups and len(items) != len(set(items)):
+        _fail(f"{name} cannot contain duplicates")
+    return items
+
+
+def headers_from_env(name: str) -> Mapping[str, str]:
+    if not (configured := _opt_env(name)):
+        return MappingProxyType({})
+    try:
+        payload = json.loads(configured, object_pairs_hook=_JSONObject)
+    except json.JSONDecodeError as exc:
+        _fail(f"{name} must be a valid JSON object", exc)
+    if not isinstance(payload, _JSONObject):
+        _fail(f"{name} must be a JSON object")
+    headers: dict[str, str] = {}
+    seen: set[str] = set()
+    for header_name, header_value in payload:
+        if _HEADER_NAME.fullmatch(header_name) is None:
+            _fail(f"{name} contains an invalid HTTP header name")
+        if (lowered := header_name.casefold()) in seen:
+            _fail(f"{name} contains duplicate HTTP header names")
+        seen.add(lowered)
+        if not isinstance(header_value, str):
+            _fail(f"{name} header values must be strings")
+        if not header_value.isascii():
+            _fail(f"{name} header values must contain only ASCII characters")
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in header_value):  # noqa: PLR2004
+            _fail(f"{name} header values must not contain control characters")
+        headers[header_name] = header_value
+    return MappingProxyType(headers)
+
+
+def _json_array(path: Path, text: str) -> list[dict[str, Any]]:
+    try:
+        items = json.loads(text)
+    except json.JSONDecodeError as exc:
+        _fail(f"{path} must contain valid JSON", exc)
+    if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
+        _fail(f"{path} must contain a JSON array of objects")
+    return items
+
+
+def _json_file(path: Path) -> list[dict[str, Any]]:
+    if not path.exists():
+        return []
+    try:
+        return _json_array(path, path.read_text(encoding="utf-8"))
+    except OSError as exc:
+        _fail(f"{path} must be readable", exc)
+
+
+def _req_str(item: dict[str, Any], field: str, ip: str) -> str:
+    if not isinstance(value := item.get(field), str) or not value.strip():
+        _fail(f"{ip}.{field} must be a non-empty string")
+    return value.strip()
+
+
+def _opt_str(item: dict[str, Any], field: str, ip: str) -> str | None:
+    return None if item.get(field) is None else _req_str(item, field, ip)
+
+
+def _coordinate(value: object, limit: int, field: str, loc_id: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        _fail(f"Location {loc_id} coordinates must be numbers")
+    if not -limit <= value <= limit:
+        _fail(f"Location {loc_id} {field} is out of range")
+    return float(value)
+
+
+def load_locations(path: Path) -> tuple[LocationSpec, ...]:
+    if not (items := _json_file(path)):
+        _fail(f"Configure at least one location in {path}")
+    locations: list[LocationSpec] = []
+    seen_ids: set[str] = set()
+    for idx, item in enumerate(items):
+        ip = f"{path}[{idx}]"
+        loc_id, name = _req_str(item, "id", ip), _opt_str(item, "name", ip)
+        if not loc_id.replace("-", "").replace("_", "").isalnum():
+            _fail("Location id must use letters, numbers, '-' or '_'")
+        if loc_id in seen_ids:
+            _fail(f"Duplicate location id: {loc_id}")
+        lat_raw, lon_raw = item.get("latitude"), item.get("longitude")
+        if (lat_raw is None) != (lon_raw is None):
+            _fail(f"Location {loc_id} must provide both latitude and longitude or neither")
+        lat = _coordinate(lat_raw, 90, "latitude", loc_id) if lat_raw is not None else None
+        lon = _coordinate(lon_raw, 180, "longitude", loc_id) if lon_raw is not None else None
+        if name is None and lat is None:
+            _fail(f"Location {loc_id} must provide a name or coordinates")
+        lang_raw, jma_raw = item.get("language", "en"), item.get("jma_office_code")
+        try:
+            if not isinstance(lang_raw, str):
+                raise TypeError  # noqa: TRY301
+            lang = normalize_language_tag(lang_raw)
+        except (TypeError, ValueError) as exc:
+            _fail(f"{ip}.language must be a basic BCP 47-like language tag", exc)
+        try:
+            jma_code = normalize_jma_office_code(jma_raw)
+        except ValueError as exc:
+            _fail(f"{ip}.jma_office_code must be a six-digit JMA office code", exc)
+        locations.append(LocationSpec(loc_id, name, lat, lon, summary_language=lang, jma_office_code=jma_code))
+        seen_ids.add(loc_id)
+    return tuple(locations)
+
+
+def backfill_location_fields(  # noqa: C901, PLR0912
+    path: Path, configured: tuple[LocationSpec, ...], resolved: tuple[ResolvedLocation, ...]
+) -> bool:
+    by_id = {loc.id: loc for loc in resolved if not loc.precision_reduced}
+    updates: dict[str, dict[str, str | float]] = {}
+    for loc in configured:
+        if (res := by_id.get(loc.id)) is None:
+            continue
+        fields: dict[str, str | float] = {}
+        if loc.name is None:
+            fields["name"] = (
+                res.name.strip()
+                if isinstance(res.name, str) and res.name.strip()
+                else _fail(f"Resolved name for location {loc.id} is invalid")
+            )
+        if loc.latitude is None and loc.longitude is None:
+            fields["latitude"] = _coordinate(res.latitude, 90, "latitude", loc.id)
+            fields["longitude"] = _coordinate(res.longitude, 180, "longitude", loc.id)
+        if fields:
+            updates[loc.id] = fields
+    if not updates:
+        return False
+    try:
+        # Write in place so single-file Docker bind mounts keep their inode.
+        with path.open("r+", encoding="utf-8") as fh:
+            items = _json_array(path, fh.read())
+            changed = False
+            for item in items:
+                if not isinstance(loc_id := item.get("id"), str) or not (upd := updates.get(loc_id)):
+                    continue
+                if "name" in upd and item.get("name") is None:
+                    item["name"], changed = upd["name"], True
+                if "latitude" in upd and item.get("latitude") is None and item.get("longitude") is None:
+                    item["latitude"], item["longitude"], changed = upd["latitude"], upd["longitude"], True
+            if not changed:
+                return False
+            fh.seek(0)
+            fh.write(json.dumps(items, ensure_ascii=False, indent=2) + "\n")
+            fh.truncate()
+            fh.flush()
+            os.fsync(fh.fileno())
+    except PermissionError as exc:
+        _fail(f"{path} must be writable to save resolved location fields", exc)
+    except OSError as exc:
+        _fail(f"Failed to save resolved location fields to {path}: {exc}", exc)
+    return True
+
+
+def _str_array(
+    item: dict[str, Any],
+    source_id: str,
+    field: str,
+    validator: Callable[[str], object] | None = None,
+) -> tuple[str, ...]:
+    if (value := item.get(field)) is None:
+        return ()
+    if not isinstance(value, list):
+        _fail(f"RSS source {source_id} field {field} must be a JSON array")
+    entries: list[str] = []
+    for idx, entry in enumerate(value):
+        ep = f"RSS source {source_id} field {field}[{idx}]"
+        if not isinstance(entry, str) or not entry.strip():
+            _fail(f"{ep} must be a non-empty string")
+        if validator is not None:
+            try:
+                validator(entry)
+            except (re.error, SelectorSyntaxError) as exc:
+                _fail(f"{ep} is invalid", exc)
+        entries.append(entry)
+    return tuple(entries)
+
+
+def load_feeds(path: Path) -> tuple[FeedConfig, ...]:
+    feeds: list[FeedConfig] = []
+    for idx, item in enumerate(_json_file(path)):
+        ip = f"{path}[{idx}]"
+        sid, name, url = _req_str(item, "id", ip), _req_str(item, "name", ip), _req_str(item, "url", ip)
+        feeds.append(
+            FeedConfig(
+                sid,
+                name,
+                url,
+                _str_array(item, sid, "verbatim_title_patterns"),
+                _str_array(item, sid, "forecast_title_patterns"),
+                _str_array(item, sid, "content_remove_selectors", compile_selector),
+                _str_array(item, sid, "content_remove_patterns", re.compile),
+                _str_array(item, sid, "location_ids"),
+            )
+        )
+    return tuple(feeds)
+
+
+def _validate_llm_provider(provider: str, headers: Mapping[str, str]) -> None:
+    try:
+        validate_any_llm_provider(provider, extra_headers=headers)
+    except ValueError as exc:
+        _fail(str(exc), exc)
+
+
+def _parse_bark_settings() -> tuple[str, str, str, str | None, str | None]:
+    if (device_key := _opt_env("BARK_DEVICE_KEY")) is None:
+        _fail("Missing required environment variable: BARK_DEVICE_KEY")
+    enc_key, enc_iv = _opt_env("BARK_ENCRYPTION_KEY"), _opt_env("BARK_ENCRYPTION_IV")
+    try:
+        if enc_key is not None:
+            validate_bark_ascii(
+                enc_key, "BARK_ENCRYPTION_KEY", {16, 24, 32}, "must contain 16, 24, or 32 ASCII characters"
+            )
+        if enc_iv is not None:
+            validate_bark_ascii(enc_iv, "BARK_ENCRYPTION_IV", {12}, "must contain exactly 12 ASCII characters")
+    except ValueError as exc:
+        _fail(str(exc), exc)
+    if (enc_key is None) != (enc_iv is None):
+        _fail("BARK_ENCRYPTION_KEY and BARK_ENCRYPTION_IV must be configured together")
+    base_url = _env("BARK_BASE_URL", BARK_BASE_URL).rstrip("/")
+    try:
+        parsed = urlsplit(base_url)
+        hostname, port = parsed.hostname, parsed.port
+    except ValueError as exc:
+        _fail("BARK_BASE_URL must be a valid absolute HTTP(S) URL", exc)
+    if (
+        parsed.scheme not in {"http", "https"}
+        or hostname is None
+        or parsed.username is not None
+        or parsed.password is not None
+        or port == 0
+        or parsed.query
+        or parsed.fragment
+    ):
+        _fail("BARK_BASE_URL must be an absolute HTTP(S) URL without credentials or parameters")
+    if not (group := _env("BARK_GROUP", "weather-briefing")):
+        _fail("BARK_GROUP must not be empty")
+    return device_key, base_url, group, enc_key, enc_iv
+
+
+@dataclass(frozen=True, slots=True)
+class Settings:
+    api_key: str | None
+    llm_provider: str
+    llm_model: str
+    llm_base_url: str | None
+    llm_extra_headers: Mapping[str, str]
+    llm_fallback_provider: str | None
+    llm_fallback_model: str | None
+    llm_fallback_extra_headers: Mapping[str, str]
+    llm_max_output_tokens: int
+    llm_max_attempts: int
+    http_timeout_seconds: float
+    timezone: pendulum.Timezone
+    locations_path: Path
+    locations: tuple[LocationSpec, ...]
+    geocoding_api_key: str | None
+    geocoding_cache_path: Path
+    feeds: tuple[FeedConfig, ...]
+    weather_briefings_enabled: bool
+    weather_providers: tuple[str, ...] | None
+    service_status_providers: tuple[str, ...]
+    service_status_publishers: tuple[str, ...]
+    service_status_language: str
+    qweather_project_id: str | None
+    qweather_credential_id: str | None
+    qweather_private_key: str | None
+    qweather_jwt_lifetime_seconds: int
+    qweather_base_url: str | None
+    nea_api_key: str | None
+    open_meteo_api_key: str | None
+    aqicn_api_token: str | None
+    state_path: Path
+    publisher: str
+    telegram_bot_token: str | None
+    telegram_chat_id: str | None
+    bark_device_key: str | None
+    bark_base_url: str
+    bark_group: str
+    bark_encryption_key: str | None
+    bark_encryption_iv: str | None
+    rss_max_attempts: int
+    rss_retry_min_seconds: float
+    rss_retry_max_seconds: float
+    rss_stale_hours: int
+    rss_failure_threshold: int
+    warning_retention_hours: int
+    history_hours: int
+    llm_history_max_documents: int
+    llm_history_max_characters: int
+    briefing_max_characters: int
+    greeting_hour: int
+    greeting_minute: int
+    hourly_cron: str
+    service_status_cron: str
+    debug: bool
+
+    @classmethod
+    def from_env(cls) -> Settings:  # noqa: C901, PLR0912, PLR0915
+        locations_path = _env_path("BRIEFING_LOCATIONS_FILE", "locations.json")
+        rss_sources_path = _env_path("RSS_SOURCES_FILE", "rss-sources.json")
+        status_providers = _env_csv(
+            "SERVICE_STATUS_PROVIDERS",
+            _env("SERVICE_STATUS_PROVIDERS"),
+            frozenset(ServiceStatusProviderName),
+            label="providers",
+            allow_empty=True,
+        )
+        weather_enabled = locations_path.is_file()
+        if not weather_enabled and not (os.getenv("SERVICE_STATUS_PROVIDERS") is not None and bool(status_providers)):
+            load_locations(locations_path)
+        feeds = load_feeds(rss_sources_path) if weather_enabled else ()
+        try:
+            tz = pendulum.timezone(_env("BRIEFING_TIMEZONE", "Asia/Shanghai"))
+        except (ValueError, KeyError) as exc:
+            _fail("Invalid timezone", exc)
+        retry_min, retry_max = _env_float("RSS_RETRY_MIN_SECONDS", 3), _env_float("RSS_RETRY_MAX_SECONDS", 5)
+        if retry_min < 0 or retry_max < retry_min:
+            _fail("RSS retry delay range is invalid")
+        selected_pub = _env("PUBLISHER", "telegram")
+        if selected_pub not in frozenset(PublisherName):
+            _fail(f"PUBLISHER must be one of: {', '.join(sorted(PublisherName))}")
+        status_pubs = _env_csv(
+            "SERVICE_STATUS_PUBLISHERS",
+            _env("SERVICE_STATUS_PUBLISHERS", selected_pub),
+            frozenset(PublisherName),
+            label="publishers",
+        )
+        bark_selected = selected_pub == PublisherName.BARK
+        tg_token, tg_chat = _opt_env("TELEGRAM_BOT_TOKEN"), _opt_env("TELEGRAM_CHAT_ID")
+        if selected_pub == PublisherName.TELEGRAM or (status_providers and PublisherName.TELEGRAM in status_pubs):
+            if tg_token is None:
+                _fail("Missing required environment variable: TELEGRAM_BOT_TOKEN")
+            if tg_chat is None:
+                _fail("Missing required environment variable: TELEGRAM_CHAT_ID")
+        max_chars = (
+            _env_int("BRIEFING_MAX_CHARACTERS", BARK_MAX_MESSAGE_LENGTH, min_value=1, max_value=BARK_MAX_MESSAGE_LENGTH)
+            if bark_selected
+            else _env_int("BRIEFING_MAX_CHARACTERS", 3500, min_value=1)
+        )
+        llm_provider, llm_headers = _env("LLM_PROVIDER", "deepseek"), headers_from_env("LLM_EXTRA_HEADERS")
+        _validate_llm_provider(llm_provider, llm_headers)
+        llm_model = _env("LLM_MODEL") or (_env("DEEPSEEK_MODEL") if llm_provider == "deepseek" else "")
+        api_key = _opt_env("DEEPSEEK_API_KEY") if llm_provider == "deepseek" else None
+        llm_base_url = (
+            (_opt_env("DEEPSEEK_API_BASE") or _opt_env("DEEPSEEK_BASE_URL")) if llm_provider == "deepseek" else None
+        )
+        if not llm_model:
+            _fail("Missing required environment variable: LLM_MODEL")
+        fb_provider, fb_model = _opt_env("LLM_FALLBACK_PROVIDER"), _opt_env("LLM_FALLBACK_MODEL")
+        if (fb_provider is None) != (fb_model is None):
+            _fail("LLM_FALLBACK_PROVIDER and LLM_FALLBACK_MODEL must be configured together")
+        fb_headers = headers_from_env("LLM_FALLBACK_EXTRA_HEADERS")
+        if fb_headers and fb_provider is None:
+            _fail("LLM_FALLBACK_EXTRA_HEADERS requires LLM_FALLBACK_PROVIDER and LLM_FALLBACK_MODEL")
+        if fb_provider is not None:
+            _validate_llm_provider(fb_provider, fb_headers)
+        locations = load_locations(locations_path) if weather_enabled else ()
+        if unknown_locs := {lid for feed in feeds for lid in feed.location_ids} - {loc.id for loc in locations}:
+            _fail("RSS sources reference unknown location ids: " + ", ".join(sorted(unknown_locs)))
+        bark_key, bark_url, bark_group, bark_enc_key, bark_enc_iv = (
+            _parse_bark_settings()
+            if bark_selected or (status_providers and PublisherName.BARK in status_pubs)
+            else (None, BARK_BASE_URL, "weather-briefing", None, None)
+        )
+        raw_wp = clean_env(os.getenv("WEATHER_PROVIDERS"))
+        weather_provs = (
+            _env_csv(
+                "WEATHER_PROVIDERS",
+                raw_wp,
+                frozenset(WeatherProviderName),
+                label="providers",
+                reject_blank=False,
+                reject_dups=False,
+            )
+            if raw_wp is not None
+            else None
+        )
+        if weather_provs is not None:
+            try:
+                validate_weather_provider_order(weather_provs)
+            except ValueError as exc:
+                _fail(str(exc), exc)
+        try:
+            status_lang = normalize_language_tag(_env("SERVICE_STATUS_LANGUAGE", "en"))
+        except ValueError as exc:
+            _fail("SERVICE_STATUS_LANGUAGE must be a supported language tag", exc)
+        if status_lang not in _SERVICE_STATUS_LANGUAGES:
+            _fail(f"SERVICE_STATUS_LANGUAGE must be one of: {', '.join(sorted(_SERVICE_STATUS_LANGUAGES))}")
+        return cls(
+            api_key=api_key,
+            llm_provider=llm_provider,
+            llm_model=llm_model,
+            llm_base_url=llm_base_url.rstrip("/") if llm_base_url else None,
+            llm_extra_headers=llm_headers,
+            llm_fallback_provider=fb_provider,
+            llm_fallback_model=fb_model,
+            llm_fallback_extra_headers=fb_headers,
+            llm_max_output_tokens=_env_int(
+                "LLM_MAX_OUTPUT_TOKENS",
+                BARK_DEFAULT_LLM_MAX_OUTPUT_TOKENS if bark_selected else _DEFAULT_LLM_MAX_OUTPUT_TOKENS,
+                min_value=1,
+            ),
+            llm_max_attempts=_env_int("LLM_MAX_ATTEMPTS", 3, min_value=1),
+            http_timeout_seconds=_env_float("HTTP_TIMEOUT_SECONDS", 30, positive=True),
+            timezone=tz,
+            locations_path=locations_path,
+            locations=locations,
+            geocoding_api_key=_opt_env("GEOCODING_API_KEY"),
+            geocoding_cache_path=_env_path("GEOCODING_CACHE_PATH", "state/geocoding.json"),
+            feeds=feeds,
+            weather_briefings_enabled=weather_enabled,
+            weather_providers=weather_provs,
+            service_status_providers=status_providers,
+            service_status_publishers=status_pubs,
+            service_status_language=status_lang,
+            qweather_project_id=_opt_env("QWEATHER_PROJECT_ID"),
+            qweather_credential_id=_opt_env("QWEATHER_CREDENTIAL_ID"),
+            qweather_private_key=_opt_env("QWEATHER_PRIVATE_KEY"),
+            qweather_jwt_lifetime_seconds=_env_int("QWEATHER_JWT_LIFETIME_SECONDS", 900, min_value=1, max_value=86_400),
+            qweather_base_url=_env("QWEATHER_API_HOST").rstrip("/") or None,
+            nea_api_key=_opt_env("NEA_API_KEY"),
+            open_meteo_api_key=_opt_env("OPEN_METEO_API_KEY"),
+            aqicn_api_token=_opt_env("AQICN_API_TOKEN"),
+            state_path=state_path_from_env(),
+            publisher=selected_pub,
+            telegram_bot_token=tg_token,
+            telegram_chat_id=tg_chat,
+            bark_device_key=bark_key,
+            bark_base_url=bark_url,
+            bark_group=bark_group,
+            bark_encryption_key=bark_enc_key,
+            bark_encryption_iv=bark_enc_iv,
+            rss_max_attempts=_env_int("RSS_MAX_ATTEMPTS", 3, min_value=1),
+            rss_retry_min_seconds=retry_min,
+            rss_retry_max_seconds=retry_max,
+            rss_stale_hours=_env_int("RSS_STALE_HOURS", 24, min_value=1),
+            rss_failure_threshold=_env_int("RSS_FAILURE_THRESHOLD", 3, min_value=1),
+            warning_retention_hours=_env_int("WARNING_RETENTION_HOURS", 12, min_value=1),
+            history_hours=_env_int("HISTORY_HOURS", 48, min_value=1),
+            llm_history_max_documents=_env_int("LLM_HISTORY_MAX_DOCUMENTS", 8, min_value=1, max_value=256),
+            llm_history_max_characters=_env_int("LLM_HISTORY_MAX_CHARACTERS", 16_000, min_value=2, max_value=1_000_000),
+            briefing_max_characters=max_chars,
+            greeting_hour=_env_int("GREETING_HOUR", 8, min_value=0, max_value=23),
+            greeting_minute=_env_int("GREETING_MINUTE", 0, min_value=0, max_value=59),
+            hourly_cron=_env_cron("BRIEFING_CRON", "9-23", hour_only=True),
+            service_status_cron=_env_cron("SERVICE_STATUS_CRON", "*/5 * * * *", hour_only=False),
+            debug=_env_bool("DEBUG", default=False),
+        )

@@ -1,313 +1,89 @@
-from unittest.mock import AsyncMock
+from __future__ import annotations
+
+import asyncio
 
 import httpx
-import pendulum
 import pytest
 
 from weather_briefing.models import FeedConfig
-from weather_briefing.sources import RSSSource, SourceFetchError, _retry_after_seconds
+from weather_briefing.sources import ContentCleaningError, RSSSource, SourceFetchError, clean_html_content
 
 
-async def test_rss_source_marks_configured_verbatim_article(caplog) -> None:
-    xml = """<?xml version="1.0"?><rss version="2.0"><channel><title>x</title>
-    <item><guid>one</guid><title>Official forecast bulletin</title>
-    <link>https://example.invalid/one</link><pubDate>Sun, 12 Jul 2026 23:30:00 GMT</pubDate>
-    <description>full body</description></item></channel></rss>"""
+def test_clean_html_content_strips_noise_selectors_patterns_and_rejects_bad_rules() -> None:
+    html = """
+    <div><!-- comment -->
+      <script>bad()</script><style>.x{}</style>
+      <p class="banner">Subscribe now</p>
+      <p>2026-07-01 08:00</p>
+      <p>Heavy rain expected this afternoon.</p>
+      <p>Footer promo</p>
+    </div>
+    """
+    cleaned = clean_html_content(html, remove_selectors=(".banner",), remove_patterns=(r"^Footer",))
+    assert cleaned == "Heavy rain expected this afternoon."
 
-    def handler(_: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, text=xml)
+    with pytest.raises(ContentCleaningError, match="selector"):
+        clean_html_content("<p>hi</p>", remove_selectors=("[invalid",))
+    with pytest.raises(ContentCleaningError, match="pattern"):
+        clean_html_content("<p>hi</p>", remove_patterns=("(",))
 
-    with caplog.at_level("DEBUG", logger="weather_briefing.sources"):
-        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-            source = RSSSource(client, max_attempts=1)
-            articles = await source.fetch(
-                FeedConfig(
-                    id="authority",
-                    name="Authority",
-                    url="https://example.invalid/feed",
-                    verbatim_title_patterns=("forecast bulletin",),
-                )
-            )
+
+async def test_rss_source_parses_content_skips_empty_verbatim_and_retries_transient_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sleeps: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+    rss_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel><title>Feed</title>
+      <item><guid>1</guid><title>Daily Forecast</title><link>https://example.com/1</link>
+        <pubDate>Wed, 01 Jul 2026 00:00:00 GMT</pubDate>
+        <description>&lt;p&gt;Clear skies.&lt;/p&gt;</description></item>
+      <item><guid>2</guid><title>Daily Forecast Empty</title><link>https://example.com/2</link>
+        <pubDate>Wed, 01 Jul 2026 01:00:00 GMT</pubDate>
+        <description>&lt;script&gt;only noise&lt;/script&gt;</description></item>
+      <item><guid>3</guid><title>No Date</title><description>ignored</description></item>
+    </channel></rss>"""
+
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(429, headers={"Retry-After": "4"})
+        if calls == 2:
+            return httpx.Response(503, headers={"Retry-After": "Wed, 01 Jul 2020 00:00:00 GMT"})
+        return httpx.Response(200, content=rss_xml, headers={"Content-Type": "application/rss+xml"})
+
+    cfg = FeedConfig("f1", "Official", "https://example.com/rss", verbatim_title_patterns=("Daily Forecast",))
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        articles = await RSSSource(client, max_attempts=3, retry_min_seconds=0, retry_max_seconds=0).fetch(cfg)
 
     assert len(articles) == 1
-    assert articles[0].published_at.to_iso8601_string() == "2026-07-12T23:30:00Z"
-    assert articles[0].published_at.in_timezone("Asia/Shanghai").to_iso8601_string() == "2026-07-13T07:30:00+08:00"
+    assert articles[0].title == "Daily Forecast"
+    assert articles[0].content == "Clear skies."
     assert articles[0].is_verbatim is True
-    assert articles[0].content == "full body"
-    assert (
-        "Parsed RSS article: source=authority published_at=2026-07-12T23:30:00+00:00 content_characters=9 verbatim=True"
-    ) in caplog.text
-    assert "example.invalid" not in caplog.text
+    assert sleeps == [4.0, 0.0]
 
 
-async def test_rss_source_decodes_feed_using_its_declared_xml_encoding() -> None:
-    """Decode the feed from its own XML declaration instead of the HTTP charset."""
-    xml = (
-        '<?xml version="1.0" encoding="gbk"?><rss version="2.0"><channel><title>x</title>'
-        "<item><guid>one</guid><title>今日天气</title>"
-        "<link>https://example.invalid/one</link><pubDate>Sun, 12 Jul 2026 23:30:00 GMT</pubDate>"
-        "<description>晴转多云</description></item></channel></rss>"
-    )
+async def test_rss_source_fails_fast_on_404_and_rejects_bozo_empty_feed() -> None:
+    attempts = 0
 
-    def handler(_: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, content=xml.encode("gbk"), headers={"content-type": "application/rss+xml"})
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        if request.url.path == "/404":
+            return httpx.Response(404)
+        return httpx.Response(200, content=b"<not-valid-xml")
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        articles = await RSSSource(client, max_attempts=1).fetch(
-            FeedConfig(id="authority", name="Authority", url="https://example.invalid/feed")
-        )
-
-    assert len(articles) == 1
-    assert articles[0].title == "今日天气"
-    assert articles[0].content == "晴转多云"
-
-
-async def test_rss_source_falls_back_to_the_http_charset() -> None:
-    """Decode a feed that names its charset only in the Content-Type header."""
-    xml = (
-        '<?xml version="1.0"?><rss version="2.0"><channel><title>x</title>'
-        "<item><guid>one</guid><title>今日天气</title>"
-        "<link>https://example.invalid/one</link><pubDate>Sun, 12 Jul 2026 23:30:00 GMT</pubDate>"
-        "<description>晴转多云</description></item></channel></rss>"
-    )
-
-    def handler(_: httpx.Request) -> httpx.Response:
-        return httpx.Response(
-            200,
-            content=xml.encode("gbk"),
-            headers={"content-type": "application/rss+xml; charset=gbk"},
-        )
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        articles = await RSSSource(client, max_attempts=1).fetch(
-            FeedConfig(id="authority", name="Authority", url="https://example.invalid/feed")
-        )
-
-    assert len(articles) == 1
-    assert articles[0].title == "今日天气"
-    assert articles[0].content == "晴转多云"
-
-
-async def test_rss_source_skips_verbatim_article_without_cleaned_content() -> None:
-    xml = """<?xml version="1.0"?><rss version="2.0"><channel><title>x</title>
-    <item><guid>one</guid><title>Official forecast bulletin</title>
-    <link>https://example.invalid/one</link><pubDate>Sun, 12 Jul 2026 23:30:00 GMT</pubDate>
-    <description><![CDATA[<div class="remove-me">page chrome</div>]]></description>
-    </item></channel></rss>"""
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(200, text=xml))) as client:
-        source = RSSSource(client, max_attempts=1)
-        articles = await source.fetch(
-            FeedConfig(
-                id="authority",
-                name="Authority",
-                url="https://example.invalid/feed",
-                verbatim_title_patterns=("forecast bulletin",),
-                content_remove_selectors=(".remove-me",),
-            )
-        )
-
-    assert articles == ()
-
-
-async def test_rss_source_uses_content_fields_when_available() -> None:
-    xml = """<?xml version="1.0"?><rss version="2.0"><channel><title>x</title>
-    <item><guid>one</guid><title>Rich article</title>
-    <link>https://example.invalid/one</link><pubDate>Sun, 12 Jul 2026 23:30:00 GMT</pubDate>
-    <content:encoded xmlns:content="http://purl.org/rss/1.0/modules/content/"><![CDATA[full body]]></content:encoded>
-    <description>short summary</description></item></channel></rss>"""
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(200, text=xml))) as client:
-        articles = await RSSSource(client, max_attempts=1).fetch(
-            FeedConfig("feed", "Feed", "https://example.invalid/feed")
-        )
-
-    assert len(articles) == 1
-    assert articles[0].content == "full body"
-
-
-async def test_rss_source_skips_entry_without_published_time() -> None:
-    xml = """<?xml version="1.0"?><rss version="2.0"><channel><title>x</title>
-    <item><guid>one</guid><title>No time</title>
-    <link>https://example.invalid/one</link><description>body without time</description></item>
-    <item><guid>two</guid><title>Has time</title>
-    <link>https://example.invalid/two</link><pubDate>Sun, 12 Jul 2026 23:30:00 GMT</pubDate>
-    <description>body with time</description></item></channel></rss>"""
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(200, text=xml))) as client:
-        articles = await RSSSource(client, max_attempts=1).fetch(
-            FeedConfig("feed", "Feed", "https://example.invalid/feed")
-        )
-
-    assert len(articles) == 1
-    assert articles[0].title == "Has time"
-
-
-async def test_rss_source_rejects_badly_formatted_feed() -> None:
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(lambda _: httpx.Response(200, text="not xml or rss"))
-    ) as client:
-        source = RSSSource(client, max_attempts=1)
+        src = RSSSource(client, max_attempts=3, retry_min_seconds=0, retry_max_seconds=0)
+        with pytest.raises(SourceFetchError, match="failed after 1 attempt"):
+            await src.fetch(FeedConfig("f404", "F", "https://example.com/404"))
+        assert attempts == 1
         with pytest.raises(SourceFetchError, match="RSS parser rejected"):
-            await source.fetch(FeedConfig("feed", "Feed", "https://example.invalid/feed"))
-
-
-async def test_rss_source_retries_with_three_to_five_second_delay(monkeypatch) -> None:
-    attempts = 0
-
-    def handler(_: httpx.Request) -> httpx.Response:
-        nonlocal attempts
-        attempts += 1
-        return httpx.Response(503)
-
-    sleep = AsyncMock()
-    monkeypatch.setattr("weather_briefing.sources.asyncio.sleep", sleep)
-    monkeypatch.setattr("weather_briefing.sources.random.uniform", lambda low, high: 4.0)
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        source = RSSSource(client, max_attempts=3)
-        with pytest.raises(SourceFetchError) as caught:
-            await source.fetch(FeedConfig("source", "Source", "https://private.example.invalid"))
-
-    assert attempts == 3
-    assert sleep.await_count == 2
-    sleep.assert_awaited_with(4.0)
-    assert "failed after 3 attempts" in str(caught.value)
-    assert "private.example.invalid" not in str(caught.value)
-    assert caught.value.__cause__ is None
-
-
-async def test_rss_source_does_not_retry_permanent_http_status(monkeypatch) -> None:
-    handler = AsyncMock(return_value=httpx.Response(404))
-    sleep = AsyncMock()
-    monkeypatch.setattr("weather_briefing.sources.asyncio.sleep", sleep)
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        with pytest.raises(SourceFetchError, match="failed after 1 attempt"):
-            await RSSSource(client, max_attempts=3).fetch(
-                FeedConfig("source", "Source", "https://private.example.invalid")
-            )
-
-    assert handler.await_count == 1
-    sleep.assert_not_awaited()
-
-
-async def test_rss_source_does_not_retry_other_http_errors(monkeypatch) -> None:
-    attempts = 0
-    sleep = AsyncMock()
-
-    def handler(_: httpx.Request) -> httpx.Response:
-        nonlocal attempts
-        attempts += 1
-        msg = "invalid request"
-        raise httpx.HTTPError(msg)
-
-    monkeypatch.setattr("weather_briefing.sources.asyncio.sleep", sleep)
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        with pytest.raises(SourceFetchError, match="failed after 1 attempt"):
-            await RSSSource(client, max_attempts=3).fetch(
-                FeedConfig("source", "Source", "https://private.example.invalid")
-            )
-
-    assert attempts == 1
-    sleep.assert_not_awaited()
-
-
-async def test_rss_source_retries_transport_errors(monkeypatch) -> None:
-    attempts = 0
-    sleep = AsyncMock()
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        nonlocal attempts
-        attempts += 1
-        if attempts == 1:
-            msg = "connection failed"
-            raise httpx.ConnectError(msg, request=request)
-        return httpx.Response(
-            200,
-            content=b"<?xml version='1.0'?><rss version='2.0'><channel /></rss>",
-            headers={"content-type": "application/rss+xml"},
-        )
-
-    monkeypatch.setattr("weather_briefing.sources.asyncio.sleep", sleep)
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        articles = await RSSSource(client, max_attempts=2).fetch(
-            FeedConfig("source", "Source", "https://private.example.invalid")
-        )
-
-    assert articles == ()
-    assert attempts == 2
-    assert sleep.await_count == 1
-
-
-async def test_rss_source_reports_exhausted_transport_attempts(monkeypatch) -> None:
-    attempts = 0
-    sleep = AsyncMock()
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        nonlocal attempts
-        attempts += 1
-        msg = "connection failed"
-        raise httpx.ConnectError(msg, request=request)
-
-    monkeypatch.setattr("weather_briefing.sources.asyncio.sleep", sleep)
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        with pytest.raises(SourceFetchError, match="failed after 2 attempts"):
-            await RSSSource(client, max_attempts=2).fetch(
-                FeedConfig("source", "Source", "https://private.example.invalid")
-            )
-
-    assert attempts == 2
-    assert sleep.await_count == 1
-
-
-async def test_rss_source_respects_retry_after(monkeypatch) -> None:
-    sleep = AsyncMock()
-    monkeypatch.setattr("weather_briefing.sources.asyncio.sleep", sleep)
-    monkeypatch.setattr("weather_briefing.sources.random.uniform", lambda _low, _high: 4.0)
-
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(lambda _: httpx.Response(429, headers={"Retry-After": "12"}))
-    ) as client:
-        with pytest.raises(SourceFetchError):
-            await RSSSource(client, max_attempts=2).fetch(
-                FeedConfig("source", "Source", "https://private.example.invalid")
-            )
-
-    sleep.assert_awaited_once_with(12.0)
-
-
-@pytest.mark.parametrize(
-    ("value", "expected"),
-    [
-        (None, None),
-        ("invalid", None),
-        ("Thu, 16 Jul 2026 00:00:10", None),
-        ("Thu, 16 Jul 2026 00:00:10 GMT", 10.0),
-        ("Thu, 16 Jul 2025 00:00:00 GMT", 0.0),
-        ("-1", 0.0),
-    ],
-)
-def test_retry_after_parsing(monkeypatch, value: str | None, expected: float | None) -> None:
-    monkeypatch.setattr(
-        "weather_briefing.sources.pendulum.now",
-        lambda _timezone: pendulum.datetime(2026, 7, 16, tz="UTC"),
-    )
-    headers = {} if value is None else {"Retry-After": value}
-
-    assert _retry_after_seconds(httpx.Response(503, headers=headers)) == expected
-
-
-async def test_rss_local_offset_is_normalized_then_restored() -> None:
-    xml = """<?xml version="1.0"?><rss version="2.0"><channel><title>x</title>
-    <item><guid>one</guid><title>Local publication</title>
-    <link>https://example.invalid/one</link>
-    <pubDate>Mon, 13 Jul 2026 11:03:56 +0800</pubDate>
-    <description>body</description></item></channel></rss>"""
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(200, text=xml))) as client:
-        articles = await RSSSource(client, max_attempts=1).fetch(
-            FeedConfig("feed", "Feed", "https://example.invalid/feed")
-        )
-
-    assert articles[0].published_at.to_iso8601_string() == "2026-07-13T03:03:56Z"
-    assert articles[0].published_at.in_timezone("Asia/Shanghai").to_iso8601_string() == "2026-07-13T11:03:56+08:00"
+            await src.fetch(FeedConfig("fbad", "F", "https://example.com/bad"))

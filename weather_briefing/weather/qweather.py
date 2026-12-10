@@ -1,44 +1,52 @@
-"""QWeather authentication, adapter, and response normalization."""
-
 from __future__ import annotations
 
 import base64
 import binascii
-import logging
 import time
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING
 
 import httpx
 import jwt
 
-from weather_briefing.api_client import api_call_extensions
-from weather_briefing.data.resources import reference_string, reference_string_tuple
+from weather_briefing.i18n import localization_table, localized_labels, match_language
 from weather_briefing.models import AirQualitySnapshot, AirQualityTimeKind, WeatherContextSnapshot
-from weather_briefing.time_utils import parse_datetime_with_default_timezone
+from weather_briefing.time_utils import datetime_timezone_specifier, parse_datetime_with_default_timezone
 
-from . import qweather_parsing
-from .base import WeatherContextError, _is_object_list, _is_string_keyed_dict, _safe_provider_error
+from .core import (
+    WeatherContextError,
+    _fail,
+    _float_value,
+    _http_json,
+    _is_str_dict,
+    _log_optional_failure,
+    _resp_fail,
+    _RespError,
+    _safe_provider_error,
+    _val_fail,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
     import pendulum
 
-_LOGGER = logging.getLogger("weather_briefing.weather_context")
-QWEATHER_LANGUAGE_SUPPORT = qweather_parsing.QWEATHER_LANGUAGE_SUPPORT
-
-
-class QWeatherAuthenticator(Protocol):
-    """Generate an authorization header for QWeather requests."""
-
-    def authorization_header(self) -> str:
-        """Return a fresh QWeather authorization header."""
-        ...
+_QWEATHER_FORMATS = localization_table("qweather")
+_QWEATHER_LANGS = {"zh-CN": "zh", "zh-TW": "zh-hant", "en": "en", "ja": "ja"}
+_DEFAULT_INDEX_TYPES = ("1", "3", "6", "7", "8", "15")
+_REQUIRED_DAILY = (
+    "fxDate",
+    "textDay",
+    "textNight",
+    "tempMin",
+    "tempMax",
+    "windDirDay",
+    "windScaleDay",
+    "humidity",
+    "precip",
+)
 
 
 class QWeatherJWTAuthenticator:
-    """Issue short-lived QWeather EdDSA JWT credentials."""
-
     def __init__(
         self,
         *,
@@ -48,29 +56,19 @@ class QWeatherJWTAuthenticator:
         lifetime_seconds: int = 900,
         clock: Callable[[], float] = time.time,
     ) -> None:
-        """Validate and retain credentials for short-lived QWeather JWTs."""
         if not 1 <= lifetime_seconds <= 86_400:  # noqa: PLR2004
-            msg = "QWeather JWT lifetime must be between 1 and 86400 seconds"
-            raise ValueError(msg)
-        self._project_id = project_id
-        self._credential_id = credential_id
+            _val_fail("QWeather JWT lifetime must be between 1 and 86400 seconds")
+        self._project_id, self._credential_id = project_id, credential_id
         try:
             self._private_key = base64.b64decode(private_key_base64, validate=True).decode("utf-8")
         except (binascii.Error, UnicodeDecodeError):
-            msg = "QWeather private key must be a Base64-encoded UTF-8 PEM"
-            raise ValueError(msg) from None
-        self._lifetime_seconds = lifetime_seconds
-        self._clock = clock
+            _val_fail("QWeather private key must be a Base64-encoded UTF-8 PEM")
+        self._lifetime_seconds, self._clock = lifetime_seconds, clock
 
     def authorization_header(self) -> str:
-        """Create a Bearer header containing a fresh short-lived JWT."""
-        issued_at = int(self._clock()) - 30
+        iat = int(self._clock()) - 30
         token = jwt.encode(
-            {
-                "sub": self._project_id,
-                "iat": issued_at,
-                "exp": issued_at + self._lifetime_seconds,
-            },
+            {"sub": self._project_id, "iat": iat, "exp": iat + self._lifetime_seconds},
             self._private_key,
             algorithm="EdDSA",
             headers={"kid": self._credential_id},
@@ -78,252 +76,262 @@ class QWeatherJWTAuthenticator:
         return f"Bearer {token}"
 
 
+def _status(value: object) -> str:
+    return value if isinstance(value, str) and len(value) == 3 and value.isascii() and value.isdigit() else "invalid"  # noqa: PLR2004
+
+
+def _format_day(item: object, language: str) -> str:
+    if not _is_str_dict(item):
+        msg = "daily forecast entries must be objects"
+        raise TypeError(msg)
+    if missing := next((f for f in _REQUIRED_DAILY if f not in item), None):
+        _resp_fail(f"daily forecast missing required field: {missing}")
+    return localized_labels(language, _QWEATHER_FORMATS)["day"].format(
+        date=item["fxDate"],
+        day=item["textDay"],
+        night=item["textNight"],
+        minimum=item["tempMin"],
+        maximum=item["tempMax"],
+        wind=item["windDirDay"],
+        scale=item["windScaleDay"],
+        humidity=item["humidity"],
+        precipitation=item["precip"],
+    )
+
+
+def _obj(payload: dict[str, object], key: str) -> dict[str, object]:
+    if not _is_str_dict(value := payload.get(key, {})):
+        _val_fail(f"{key} must be an object")
+    return value
+
+
+def _air_quality(
+    payload: dict[str, object],
+    source_url: str,
+    effective_at: pendulum.DateTime | None,
+    time_kind: AirQualityTimeKind,
+    output_language: str,
+) -> AirQualitySnapshot:
+    labels = localized_labels(output_language, _QWEATHER_FORMATS)
+    if not isinstance(indexes := payload["indexes"], list) or not indexes or not _is_str_dict(index := indexes[0]):
+        _val_fail("indexes must contain at least one object")
+    if not isinstance(pollutants := payload["pollutants"], list):
+        _val_fail("pollutants must be a list")
+    if (pm25 := next((v for v in pollutants if _is_str_dict(v) and v.get("code") == "pm2p5"), None)) is None:
+        _val_fail("pollutants does not contain pm2p5")
+    conc, health = _obj(pm25, "concentration"), _obj(index, "health")
+    advice = _obj(health, "advice")
+    code, std_name = str(index["code"]), str(index.get("name") or index["code"])
+    standard = std_name if std_name == code else labels["aqi_standard"].format(name=std_name, code=code)
+    sub_indexes = pm25.get("subIndexes", ())
+    pm25_aqi = (
+        next((_float_value(v["aqi"]) for v in sub_indexes if _is_str_dict(v) and v.get("code") == code), None)
+        if isinstance(sub_indexes, list)
+        else None
+    )
+    conc_val, conc_unit = conc.get("value"), conc.get("unit")
+    _float_value(index["aqi"])
+    return AirQualitySnapshot(
+        "air-quality:qweather",
+        "QWeather",
+        source_url,
+        effective_at,
+        time_kind,
+        str(index.get("aqiDisplay", index["aqi"])),
+        standard,
+        pm25_aqi,
+        None if conc_val is None else _float_value(conc_val),
+        None if conc_unit is None else str(conc_unit),
+        str(index.get("category", labels["unknown"])),
+        str(advice.get("generalPopulation") or health.get("effect", "")),
+        output_language,
+    )
+
+
 class QWeatherProvider:
-    """Fetch weather, lifestyle, and air-quality context from QWeather."""
-
-    language_support = QWEATHER_LANGUAGE_SUPPORT
-
-    @property
-    def output_language(self) -> str:
-        """Return the selected QWeather response language."""
-        return self._output_language
-
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         client: httpx.AsyncClient,
         *,
-        authenticator: QWeatherAuthenticator,
+        authenticator: QWeatherJWTAuthenticator,
         base_url: str,
         index_types: tuple[str, ...] | None = None,
         output_language: str = "zh-CN",
+        location_timezone: str | None = None,
     ) -> None:
-        """Configure authenticated QWeather access and lifestyle index selection."""
-        self._client = client
-        self._authenticator = authenticator
-        self._base_url = base_url
-        self._output_language = QWEATHER_LANGUAGE_SUPPORT.match(output_language)
-        self._api_language = QWEATHER_LANGUAGE_SUPPORT.api_code(self._output_language)
-        self._index_types = index_types or reference_string_tuple(
-            "provider_defaults.json", "qweather_lifestyle_index_types"
-        )
-        self._allergen_index_type = reference_string("provider_defaults.json", "qweather_allergen_index_type")
+        self._client, self._authenticator, self._base_url = client, authenticator, base_url
+        self._output_language = match_language(output_language, _QWEATHER_LANGS, "zh-CN")
+        self._location_timezone = location_timezone
+        self._api_language = _QWEATHER_LANGS[self._output_language]
+        self._index_types = index_types or _DEFAULT_INDEX_TYPES
 
-    async def fetch(  # noqa: C901, PLR0912, PLR0915
-        self,
-        latitude: float,
-        longitude: float,
-        *,
-        forecast_date: pendulum.Date | None = None,
+    async def _get_json(
+        self, path: str, params: dict[str, str], headers: dict[str, str], operation: str, label: str
+    ) -> dict[str, object]:
+        payload = await _http_json(
+            self._client, f"{self._base_url}{path}", "qweather", operation, params=params, headers=headers
+        )
+        if not _is_str_dict(payload):
+            _resp_fail(f"{label} response must be an object")
+        return payload
+
+    async def fetch(
+        self, latitude: float, longitude: float, *, forecast_date: pendulum.Date | None = None
     ) -> WeatherContextSnapshot:
-        """Fetch and normalize QWeather context for a location."""
-        operation = "authentication"
+        operation, loc = "authentication", f"{longitude:.2f},{latitude:.2f}"
         try:
             headers = {"Authorization": self._authenticator.authorization_header()}
             operation = "weather forecast"
-            weather_response = await self._client.get(
-                f"{self._base_url}/v7/weather/3d",
-                params={
-                    "location": f"{longitude:.2f},{latitude:.2f}",
-                    "lang": self._api_language,
-                    "unit": "m",
-                },
-                headers=headers,
-                extensions=api_call_extensions("qweather", "weather-forecast"),
+            weather_payload = await self._get_json(
+                "/v7/weather/3d",
+                {"location": loc, "lang": self._api_language, "unit": "m"},
+                headers,
+                "weather-forecast",
+                "weather",
             )
-            weather_response.raise_for_status()
-            weather_payload = weather_response.json()
-            if not _is_string_keyed_dict(weather_payload):
-                msg = "weather response must be an object"
-                raise qweather_parsing.QWeatherResponseError(msg)  # noqa: TRY301
             if weather_payload.get("code") != "200":
-                msg = (
-                    "QWeather returned a non-success weather status "
-                    f"code={qweather_parsing.safe_api_status(weather_payload.get('code'))}"
-                )
-                raise WeatherContextError(  # noqa: TRY301
-                    msg
-                )
+                _fail(f"QWeather returned a non-success weather status code={_status(weather_payload.get('code'))}")
             operation = "weather forecast parsing"
-            daily_forecasts = weather_payload.get("daily", [])
-            if not _is_object_list(daily_forecasts):
-                msg = "daily forecast must be an array"
-                raise qweather_parsing.QWeatherResponseError(msg)  # noqa: TRY301
-            forecast_index: int | None = None
-            if forecast_date is None:
-                selected_forecasts = daily_forecasts[:2]
-            else:
-                matching_forecasts = tuple(
-                    (index, item)
-                    for index, item in enumerate(daily_forecasts)
-                    if isinstance(item, dict) and item.get("fxDate") == str(forecast_date)
-                )
-                selected_forecasts = tuple(item for _, item in matching_forecasts)
-                if matching_forecasts:
-                    forecast_index = matching_forecasts[0][0]
-            weather_forecast = tuple(
-                qweather_parsing.format_day(item, self._output_language) for item in selected_forecasts
+            if not isinstance(daily := weather_payload.get("daily", []), list):
+                _resp_fail("daily forecast must be an array")
+            matches = (
+                [(i, d) for i, d in enumerate(daily) if isinstance(d, dict) and d.get("fxDate") == str(forecast_date)]
+                if forecast_date is not None
+                else []
             )
-            if not weather_forecast:
-                if forecast_date is None:
-                    msg = "QWeather returned no daily forecast"
-                    raise WeatherContextError(msg)  # noqa: TRY301
-                msg = f"QWeather returned no forecast for {forecast_date}"
-                raise WeatherContextError(msg)  # noqa: TRY301
-
-            indices_payload: dict[str, object] = {}
-            lifestyle_advice: tuple[str, ...] = ()
-            allergen_advice_available = False
-            try:
-                indices_days = "3d" if forecast_index else "1d"
-                indices_response = await self._client.get(
-                    f"{self._base_url}/v7/indices/{indices_days}",
-                    params={
-                        "type": ",".join(self._index_types),
-                        "location": f"{longitude:.2f},{latitude:.2f}",
-                        "lang": self._api_language,
-                    },
-                    headers=headers,
-                    extensions=api_call_extensions("qweather", "lifestyle-indices"),
+            selected = daily[:2] if forecast_date is None else [d for _, d in matches]
+            forecast_index = matches[0][0] if matches else None
+            if not (weather_forecast := tuple(_format_day(item, self._output_language) for item in selected)):
+                _fail(
+                    "QWeather returned no daily forecast"
+                    if forecast_date is None
+                    else f"QWeather returned no forecast for {forecast_date}"
                 )
-                indices_response.raise_for_status()
-                parsed_indices_payload = indices_response.json()
-                if not _is_string_keyed_dict(parsed_indices_payload):
-                    msg = "indices response must be an object"
-                    raise qweather_parsing.QWeatherResponseError(msg)  # noqa: TRY301
-                if parsed_indices_payload.get("code") != "200":
-                    msg = (
-                        "non-success indices status "
-                        f"code={qweather_parsing.safe_api_status(parsed_indices_payload.get('code'))}"
-                    )
-                    raise qweather_parsing.QWeatherResponseError(  # noqa: TRY301
-                        msg
-                    )
-                indices_payload = parsed_indices_payload
-                daily_indices_payload = indices_payload.get("daily", [])
-                if not _is_object_list(daily_indices_payload):
-                    msg = "daily indices must be an array"
-                    raise qweather_parsing.QWeatherResponseError(msg)  # noqa: TRY301
-                daily_indices = tuple(
-                    item
-                    for item in daily_indices_payload
-                    if _is_string_keyed_dict(item) and (forecast_date is None or item.get("date") == str(forecast_date))
-                )
-                if forecast_date is None and len(daily_indices) != len(daily_indices_payload):
-                    msg = "daily indices must contain objects"
-                    raise TypeError(msg)  # noqa: TRY301
-                lifestyle_advice = tuple(
-                    qweather_parsing.format_lifestyle(item, self._output_language) for item in daily_indices
-                )
-                allergen_advice_available = any(
-                    str(item.get("type")) == self._allergen_index_type for item in daily_indices
-                )
-            except (httpx.HTTPError, qweather_parsing.QWeatherResponseError, KeyError, TypeError, ValueError) as exc:
-                reason = (
-                    str(exc) if isinstance(exc, qweather_parsing.QWeatherResponseError) else _safe_provider_error(exc)
-                )
-                _LOGGER.warning(
-                    "Weather API optional call failed provider=qweather operation=lifestyle-indices reason=%s",
-                    reason,
-                )
+            indices_payload, lifestyle_advice, allergen_available = await self._fetch_indices(
+                loc, headers, forecast_date, forecast_index
+            )
             source_url = str(
                 weather_payload.get("fxLink") or indices_payload.get("fxLink") or "https://www.qweather.com/"
             )
-            update_time = weather_payload.get("updateTime")
-            if not isinstance(update_time, str) or not update_time.strip():
-                update_time = indices_payload.get("updateTime")
-            if not isinstance(update_time, str) or not update_time.strip():
-                msg = "QWeather response is missing a non-empty updateTime"
-                raise WeatherContextError(msg)  # noqa: TRY301
+            update_time = next(
+                (
+                    v.strip()
+                    for v in (weather_payload.get("updateTime"), indices_payload.get("updateTime"))
+                    if isinstance(v, str) and v.strip()
+                ),
+                None,
+            )
+            if update_time is None:
+                _fail("QWeather response is missing a non-empty updateTime")
             observed_at = parse_datetime_with_default_timezone(
-                update_time.strip(),
-                "Asia/Shanghai",
-                context="QWeather update time",
+                update_time, "Asia/Shanghai", context="QWeather update time"
             )
         except WeatherContextError:
             raise
-        except qweather_parsing.QWeatherResponseError as exc:
-            msg = f"QWeather {operation} failed: {exc}"
-            raise WeatherContextError(msg) from None
+        except _RespError as exc:
+            _fail(f"QWeather {operation} failed: {exc}")
         except (httpx.HTTPError, jwt.PyJWTError, KeyError, TypeError, ValueError) as exc:
-            detail = _safe_provider_error(exc)
-            msg = f"QWeather {operation} failed: {detail}"
-            raise WeatherContextError(msg) from None
-
+            _fail(f"QWeather {operation} failed: {_safe_provider_error(exc)}")
         air_quality = await self._fetch_air_quality(
-            latitude,
-            longitude,
-            headers,
-            source_url,
-            forecast_index=forecast_index,
+            latitude, longitude, headers, source_url, forecast_date=forecast_date, observed_at=observed_at
         )
         return WeatherContextSnapshot(
-            source_id="weather:qweather",
-            source_name="QWeather",
-            source_url=source_url,
-            observed_at=observed_at,
-            weather_forecast=weather_forecast,
+            "weather:qweather",
+            "QWeather",
+            source_url,
+            observed_at,
+            weather_forecast,
             lifestyle_advice=lifestyle_advice,
             air_quality=air_quality,
-            allergen_advice_available=allergen_advice_available,
+            allergen_advice_available=allergen_available,
             output_language=self._output_language,
         )
 
-    async def fetch_for_date(
-        self,
-        latitude: float,
-        longitude: float,
-        forecast_date: pendulum.Date,
-    ) -> WeatherContextSnapshot:
-        """Fetch QWeather context for an explicit forecast date."""
-        return await self.fetch(latitude, longitude, forecast_date=forecast_date)
+    async def _fetch_indices(
+        self, loc: str, headers: dict[str, str], forecast_date: pendulum.Date | None, forecast_index: int | None
+    ) -> tuple[dict[str, object], tuple[str, ...], bool]:
+        metadata: dict[str, object] = {}
+        try:
+            payload = await self._get_json(
+                f"/v7/indices/{'3d' if forecast_index else '1d'}",
+                {"type": ",".join(self._index_types), "location": loc, "lang": self._api_language},
+                headers,
+                "lifestyle-indices",
+                "indices",
+            )
+            if payload.get("code") != "200":
+                _resp_fail(f"non-success indices status code={_status(payload.get('code'))}")
+            metadata = payload
+            if not isinstance(raw := payload.get("daily", []), list):
+                _resp_fail("daily indices must be an array")
+            daily = tuple(
+                item
+                for item in raw
+                if _is_str_dict(item) and (forecast_date is None or item.get("date") == str(forecast_date))
+            )
+            if forecast_date is None and len(daily) != len(raw):
+                msg = "daily indices must contain objects"
+                raise TypeError(msg)  # noqa: TRY301
+            lb = localized_labels(self._output_language, _QWEATHER_FORMATS)
+            advice = tuple(
+                lb["lifestyle"].format(
+                    name=str(i["name"]),
+                    category=str(i.get("category", lb["unknown"])),
+                    text=str(i.get("text") or lb["no_details"]),
+                )
+                for i in daily
+            )
+            return payload, advice, any(str(i.get("type")) == "7" for i in daily)
+        except (httpx.HTTPError, _RespError, KeyError, TypeError, ValueError) as exc:
+            _log_optional_failure("qweather", "lifestyle-indices", exc)
+            return metadata, (), False
 
-    async def _fetch_air_quality(
+    async def _fetch_air_quality(  # noqa: PLR0913
         self,
         latitude: float,
         longitude: float,
         headers: dict[str, str],
         source_url: str,
         *,
-        forecast_index: int | None,
+        forecast_date: pendulum.Date | None,
+        observed_at: pendulum.DateTime,
     ) -> AirQualitySnapshot | None:
         try:
-            endpoint = "current" if forecast_index is None else "daily"
-            response = await self._client.get(
-                f"{self._base_url}/airquality/v1/{endpoint}/{latitude:.2f}/{longitude:.2f}",
-                params={"lang": self._api_language},
-                headers=headers,
-                extensions=api_call_extensions("qweather", "air-quality"),
+            endpoint = "current" if forecast_date is None else "daily"
+            payload = await self._get_json(
+                f"/airquality/v1/{endpoint}/{latitude:.2f}/{longitude:.2f}",
+                {"lang": self._api_language},
+                headers,
+                "air-quality",
+                "air-quality",
             )
-            response.raise_for_status()
-            payload = response.json()
-            effective_at = None
-            time_kind = AirQualityTimeKind.OBSERVATION
-            if forecast_index is not None:
-                days = payload["days"]
-                if (
-                    not isinstance(days, list)
-                    or forecast_index >= len(days)
-                    or not isinstance(days[forecast_index], dict)
-                ):
-                    msg = "daily air-quality forecast is unavailable"
-                    raise ValueError(msg)  # noqa: TRY301
-                payload = days[forecast_index]
-                effective_at = parse_datetime_with_default_timezone(
-                    str(payload["forecastStartTime"]),
-                    "Asia/Shanghai",
-                    context="QWeather air-quality forecast start time",
-                )
+            effective_at, time_kind = None, AirQualityTimeKind.OBSERVATION
+            if forecast_date is not None:
+                payload, effective_at = self._forecast_air_day(payload, forecast_date, observed_at)
                 time_kind = AirQualityTimeKind.FORECAST
-            return qweather_parsing.air_quality_snapshot(
-                payload,
-                source_url,
-                effective_at,
-                time_kind,
-                self._output_language,
-            )
+            return _air_quality(payload, source_url, effective_at, time_kind, self._output_language)
         except (httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
-            _LOGGER.warning(
-                "Weather API optional call failed provider=qweather operation=air-quality reason=%s",
-                _safe_provider_error(exc),
-            )
+            _log_optional_failure("qweather", "air-quality", exc)
             return None
+
+    def _forecast_air_day(
+        self, payload: dict[str, object], forecast_date: pendulum.Date, observed_at: pendulum.DateTime
+    ) -> tuple[dict[str, object], pendulum.DateTime]:
+        days = payload.get("days")
+        if isinstance(days, list):
+            timezone = self._location_timezone or datetime_timezone_specifier(
+                observed_at, context="QWeather update time"
+            )
+            for day in days:
+                if not _is_str_dict(day) or not isinstance(start := day.get("forecastStartTime"), str):
+                    continue
+                try:
+                    at = parse_datetime_with_default_timezone(
+                        start, timezone, context="QWeather air-quality forecast start time"
+                    )
+                except ValueError:
+                    continue
+                if at.in_timezone(self._location_timezone or observed_at.timezone or timezone).date() == forecast_date:
+                    return day, at
+        msg = "daily air-quality forecast is unavailable for the requested date"
+        raise ValueError(msg)

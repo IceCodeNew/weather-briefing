@@ -18,27 +18,25 @@
 主要边界包括：
 
 - `GeocodingProvider`：把地点名称解析为坐标；
-- `WeatherContextProvider`：提供完整天气信息；
-- `ContextCapabilityProvider`：补充空气质量、过敏原、预警或短时预报；
-- `LLMProvider`：把上下文转换为平台无关的结构化结果；
-- `NotificationDecisionProvider`：把带消息类型的候选交给对应通知策略；
-- `DeliveryProvider`：渲染并发送结果；
-- `SQLiteStateStore`：保存文章、简报、预警和运行状态。
+- `WeatherContextProvider` 与 `CapabilityProviderSet`：提供主天气、空气质量回退与地区补充能力；
+- `LLMProvider`：把上下文转换为平台无关的结构化简报、通知布尔决策或忠实翻译；
+- `DeliveryProvider`：按平台格式渲染、分块并投递结果；
+- `SQLiteStateStore`：原子保存文章、简报、预警、服务状态和运行健康状态。
 
-包职责如下：
+模块职责按单向无环依赖分层组织：
 
-- `config` 在环境变量和私密文件边界完成解析与校验；
-- `geocoding` 包含定位协议、候选匹配、外部服务适配器和缓存解析器；
-- `weather` 包含平台无关协议、各天气服务的请求适配器、独立响应解析、能力组合和来源文档转换；
-- `llm` 只包含模型协议、结构化 schema、any-llm 兼容适配器、传输细节和结果解析，不选择消息类型或通知提示词；
-- `notification_decision` 保存可独立迁移的判断契约、按类型分派的策略服务，以及每种消息自己的提示词；
-- `delivery` 分离平台无关投递协议、渲染器和具体平台适配器；
-- `application` 保存历史上下文预算、模型输入构造、消息类型专属判断输入和输出契约修复等应用策略；
-- `composition` 按天气、投递、LLM 和通知策略分别组装外部服务；`cli` 只负责命令生命周期，参数解析、调度规则和运行时诊断各有独立模块；
-- `persistence` 按文章与简报、天气上下文、预警、健康状态和服务状态拆分操作，跨领域业务结果仍由单个 `SQLiteStateStore` 原子提交；
-- `data` 保存随程序发布的内容生成提示词、端点、分类和本地化资源；通知判断提示词由对应的 `notification_decision` 功能包持有。
-
-包的 `__init__` 只导出有意支持的功能接口，测试直接引用行为的所有者模块。
+- `models`、`time_utils`、`i18n`、`api_client` 和 `data` 提供领域数据模型、带时区时间解析、本地化表、隐私安全 HTTP 日志和随程序发布的提示词；
+- `persistence` 持有单个 `SQLiteStateStore`、限时诊断开关 `SQLiteRuntimeDiagnostics`、进程文件锁与日志配置；
+- `delivery` 按推送厂商拆分：`delivery/core.py` 统一纯文本/HTML/Bark 渲染、分块发送和 `DeliveryProvider`，`delivery/telegram.py` 与 `delivery/bark.py` 各自隔离 Telegram HTML 分块/错误分类和 Bark AES-GCM 加密/响应校验；
+- `geocoding` 包含定位协议、名称匹配与降精度规则、Open-Meteo/Nominatim 适配器和 `CachedLocationResolver`；
+- `llm` 包含 Pydantic 结构化输出 schema、`AnyLLMStructuredProvider`、`FallbackLLMProvider`、`LazyServiceStatusLLM` 及 provider 兼容性校验；
+- `sources` 提供 HTML 正文清洗函数 `clean_html_content` 与带重试的 `RSSSource`；
+- `weather` 按厂商拆分：`weather/core.py` 包含协议、路由规则、`CapabilityProviderSet` 和来源文档转换，`weather/open_meteo.py`、`weather/qweather.py` 和 `weather/regional.py`（AQICN、JMA、NEA）各自隔离对应厂商的请求与解析；
+- `history` 负责历史天气上下文的去重、基线保留、确定性压缩与字符/文档预算告警指纹；
+- `config` 在环境变量和私密 JSON 文件边界完成配置解析、校验与原地 inode 保留的地点回写；
+- `service_status` 通过声明式规格驱动官方状态页 feed 采集、服务面分类、通知判断、按需翻译和多平台投递；
+- `service` 编排天气简报的采集、新鲜度过滤、契约验证与修复重试、通知判断、原子提交和运维告警；
+- `cli` 作为薄入口和组合根，负责命令行解析、调度窗口检查、进程串行锁、常驻调度和诊断命令。
 
 ## 配置入口
 
@@ -49,7 +47,7 @@
 
 配置在进入业务流程前完成类型、范围和必填校验。应用拥有的固定选项会拒绝未知值。第三方模型名称和厂商参数交给对应 SDK 校验。
 
-`locations.json` 的每个地点都必须填写唯一的 `id`。`id` 用于区分地点，配置后不要随意修改。每个地点还应至少提供以下两项之一：地点名称；完整的经纬度坐标。
+`locations.json` 的每个地点都必须填写唯一的 `id`。`id` 用于区分地点，配置后不要随意修改。每个地点还应至少提供以下两项之一：地点名称；完整的经纬度坐标。坐标必须使用 JSON 数值，不接受字符串或布尔值。
 
 可选 `language` 是简报目标语言，默认 `en`。日本地点可用 `jma_office_code` 指定六位 JMA 预报区代码。
 
@@ -67,7 +65,7 @@ RSS 来源可以按地点 ID 限定范围，并配置正文清洗规则。`verba
 
 正向查询按顺序匹配逗号分隔的地点名称、地区和国家。定位结果可以在这些名称之间包含其他行政区。
 
-只有带中文地址标记的结构化名称会在正向查询全部失败后根据 `geography.json` 降低精度。其他名称不会删除末尾数字、地区或国家后重试。
+只有带中文地址标记的结构化名称会在正向查询全部失败后按内置地址降精度规则逐步降低精度。其他名称不会删除末尾数字、地区或国家后重试。
 
 降低精度后的每个名称仍会依次交给 Open-Meteo Geocoding 和 Nominatim。
 
@@ -135,7 +133,9 @@ JMA 没有 office code 时不会猜测东京或其他预报区。
 
 ### 日期和空气质量
 
-指定目标日期时，天气、空气质量、生活指数和过敏原要选择同一天的数据。服务不支持该日期时保留明确缺失，不复用当前观测或其他日期建议。
+指定目标日期时，天气、空气质量、生活指数和过敏原要选择同一天的数据。和风天气按空气质量预报自身的 `forecastStartTime` 匹配地点的日历日期，不复用天气预报数组的下标。优先采用定位时区；地点没有定位时区时采用部署的 `BRIEFING_TIMEZONE`，以目标日期的夏令时规则换算。没有 UTC 偏移且因夏令时而重复或不存在的本地时间不用于匹配。服务不支持该日期时保留明确缺失，不复用当前观测或其他日期建议。
+
+Open-Meteo 的本地钟点如因夏令时结束而重复，只有响应中的 `utc_offset_seconds` 与该时区的一个有效偏移相符时才使用该时刻。天气与空气质量分别使用各自响应的偏移。
 
 当前来源文档在应用层关联用于新鲜度比较的时刻：天气使用快照更新时间，空气质量和过敏原优先使用各自的观测时刻，没有独立时刻时回退天气快照时间。应用层统一执行产品需求定义的新鲜度窗口；指定日期的预报和没有当前观测语义的文档不参与比较。
 
@@ -153,7 +153,7 @@ Open-Meteo 的逐小时空气质量和花粉预报按目标日峰值生成生活
 
 ## RSS、正文清洗与来源
 
-`ContentCleaner` 位于 RSS 采集和业务规则之间。默认实现解析 HTML，移除脚本、样式、评论、弹窗和独立时间戳，再输出纯文本。来源特有的 CSS selector 和署名规则由私密配置提供。
+`clean_html_content` 位于 RSS 采集和业务规则之间，解析 HTML 并移除脚本、样式、评论、弹窗和独立时间戳后输出纯文本。来源特有的 CSS selector 和署名规则由私密配置提供。
 
 命中完整转发规则的文章不经过模型改写。这里的“完整”指保留清洗后的正文语义，不表示保留网页 HTML 和交互组件。清洗后为空的文章不会进入本轮输入，也不会标记为已处理。
 
@@ -163,21 +163,21 @@ Open-Meteo 的逐小时空气质量和花粉预报按目标日峰值生成生活
 
 ## AI 服务状态
 
-`ServiceStatusProvider` 与 `WeatherContextProvider` 同级，返回平台无关的 `ServiceStatusSnapshot`。每个厂商适配器在独立模块中；当前注册 DeepSeek、OpenAI、Anthropic 和 Kimi。运行时通过 `SERVICE_STATUS_PROVIDERS` 选择，默认启用全部，空值关闭。
+`StatusFeedProvider` 与 `WeatherContextProvider` 同级，返回平台无关的 `ServiceStatusSnapshot`。`service_status.py` 以声明式规格注册 DeepSeek、OpenAI、Anthropic 和 Kimi。运行时通过 `SERVICE_STATUS_PROVIDERS` 选择，默认关闭，支持逗号分隔启用多个厂商。
 
 四个 provider 都读取官方状态页的事件 feed。feed 的稳定事件标识、正文状态和受影响范围共同形成 revision ID，能够覆盖故障进展、影响范围变化和明确恢复，又避免每五分钟下载完整历史 API。适配器从官方事件标题和受影响组件保守分类为 `web`、`api` 或 `other`；未知范围不做推断。成功处理的状态、正文和受影响范围一同进入下一修订的通知判断。状态页失败属于可选来源失败，不阻断其他状态源或天气任务。
 
 服务状态使用 `SERVICE_STATUS_CRON` 独立调度，默认 `*/5 * * * *`。调度器可以同时注册天气和服务状态任务；没有地点文件但显式配置了状态来源时只注册服务状态任务。两类任务只共享进程级状态锁，避免并发写入持久化状态。首次读取的已恢复历史只建立基线；新的官方消息先进入独立的通知价值判断，值得打扰用户时才投递。成功投递或明确判定无需通知后才记录 handled revision，因此投递失败可以重试。
 
-通知价值判断独立于采集、内容生成、翻译和投递。调用方先构造 `NotificationAssessment(kind, payload)`，`NotificationDecisionService` 再按 `kind` 分派到一个明确注册的策略。天气简报和服务状态各自拥有判断输入、提示词和策略注册；策略协议也允许未来消息类型使用不依赖 LLM 的实现。模型适配器只执行策略给出的提示词与载荷，不知道消息类型，也不决定选用哪个提示词。天气预报和手动要求立即发送的可听简报固定投递，不调用通知价值判断；最后时段的兜底简报仍调用策略，以决定正常提醒还是无声投递。
+通知价值判断独立于采集、内容生成、翻译和投递。`BriefingService` 与 `ServiceStatusMonitor` 各自持有专属通知判断提示词并构造判断载荷，调用 `LLMProvider.decide_notification()` 返回布尔结果。模型适配器只执行调用方给出的提示词与载荷，不知道消息类型，也不决定选用哪个提示词。天气预报和手动要求立即发送的可听简报固定投递，不调用通知价值判断；最后时段的兜底简报仍调用通知判断，以决定正常提醒还是无声投递。
 
 成功投递天气简报时，状态库在同一事务中分别保存平台渲染后的历史正文和已通过验证的平台无关候选载荷。下一次天气通知判断比较平台无关候选，不从 Telegram、Bark 或其他渲染结果反推事实；迁移前没有候选载荷的旧记录回退到历史正文。
 
-服务状态没有预定义故障或恢复文本，标题和正文只来自官方消息。消息为英语或 `SERVICE_STATUS_LANGUAGE` 指定语言时原样转发，语言不匹配时只请求忠实翻译，失败时回退官方原文。`SERVICE_STATUS_PUBLISHERS` 接受逗号分隔的一个或多个平台，未配置时回退天气的单值 `PUBLISHER`；每个 revision 分平台记录投递结果，部分平台失败后的重试不会向已成功的平台重复发送。服务状态不进入天气 `SourceDocument`、历史预算或简报结构化输出。
+服务状态没有预定义故障或恢复文本，标题和正文只来自官方消息。消息为英语或 `SERVICE_STATUS_LANGUAGE` 指定语言时原样转发，语言不匹配时只请求忠实翻译，失败时回退官方原文。`SERVICE_STATUS_PUBLISHERS` 接受逗号分隔的一个或多个平台，未配置时回退天气的单值 `PUBLISHER`；每个 revision 分平台记录投递结果，一个平台失败不会阻止本轮投递到其他平台，后续只重试尚未确认的平台。服务状态不进入天气 `SourceDocument`、历史预算或简报结构化输出。
 
 ## 大语言模型
 
-`AnyLLMStructuredProvider` 是 any-llm SDK 的薄适配器。它分别实现内容生成、通知布尔判断和服务状态翻译的窄结构化调用；JSON Object 请求拼装、异常归一化和 SDK 资源关闭由独立传输模块负责。模型厂商的认证、API Base、超时和网络重试由 any-llm 及厂商 SDK 处理。
+`AnyLLMStructuredProvider` 是 any-llm SDK 的薄适配器。它在 `llm.py` 中实现内容生成、通知布尔判断和服务状态翻译的窄结构化调用，并负责 JSON Object 请求拼装、异常归一化和 SDK 资源关闭。模型厂商的认证、API Base、超时和网络重试由 any-llm 及厂商 SDK 处理。
 
 `LLM_PROVIDER` 使用 any-llm 的 provider ID，`LLM_MODEL` 使用对应模型 ID。已部署的 DeepSeek 旧变量只在配置入口作为通用变量的后备。
 
@@ -205,7 +205,7 @@ CLI 负责关闭自己创建的模型服务对象及其网络资源。测试或�
 
 模型返回平台无关的 `BriefingResult`。Telegram 和纯文本渲染器分别负责标题、链接、转义和长度限制。Bark 使用紧凑纯文本渲染器，将带来源编号的 headline 放入通知标题，正文不再重复标题，并以短编号关联末尾的来源名称表；来源 URL 省略，但仍保留逐项引用校验。
 
-Telegram publisher 把静默标志转换为 `disable_notification=true`。INFO 日志记录消息长度、分块数量、单条消息模式和静默投递选项，但不记录正文、Bot Token 或 Chat ID。
+Telegram 的 `sendMessage` 只有在 HTTP 成功、JSON 回执为 `ok: true` 且 `result` 包含整数 `message_id` 时才确认投递。Telegram publisher 把静默标志转换为 `disable_notification=true`。INFO 日志记录消息长度、分块数量、单条消息模式和静默投递选项，但不记录正文、Bot Token 或 Chat ID。
 
 Telegram 拒绝请求时，publisher 以唯一一条 WARNING 记录 HTTP 状态、分块位置和安全错误类别。错误类别来自已知的 Telegram API 描述、`parameters.migrate_to_chat_id` 字段和 HTTP 状态映射，未知响应不会原样进入日志。投递异常携带结构化错误类别；当业务消息因目标会话、Bot 身份或发送权限不可用而失败，且运维告警复用同一投递对象时，服务不再尝试通过该对象发送失败告警，只记录跳过原因。
 
@@ -252,7 +252,7 @@ INFO 日志记录服务、操作、方法、结果、耗时、HTTP 状态或异�
 
 常规日志不记录凭据、坐标、标题、正文、URL、接收方标识或异常消息。第三方 SDK logger 保持 WARNING，避免其调试内容绕过隐私边界。
 
-完整渲染正文只能通过限时诊断开关启用，并且还要求 `DEBUG=true`。应用只记录自己控制的字段，不直接开放第三方 SDK 原始 DEBUG 日志。
+完整渲染正文只能通过限时诊断开关启用，并且还要求 `DEBUG=true`。每次记录模型请求、响应或投递分块前都重新检查开关，不能沿用异步请求前的授权。应用只记录自己控制的字段，不直接开放第三方 SDK 原始 DEBUG 日志。
 
 诊断状态读取失败时按关闭处理，不能阻断消息投递。
 
