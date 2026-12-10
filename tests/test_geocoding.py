@@ -134,7 +134,7 @@ async def test_geocoding_error_guards_and_corrupt_cache(tmp_path: Path) -> None:
     bad_cache = tmp_path / "bad.json"
     bad_cache.write_text("{not-json", encoding="utf-8")
     async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(500))) as client:
-        resolver = CachedLocationResolver(OpenMeteoGeocodingProvider(client), bad_cache)
+        resolver = CachedLocationResolver((OpenMeteoGeocodingProvider(client),), bad_cache)
         with pytest.raises(GeocodingError, match="readable JSON"):
             await resolver.resolve(LocationSpec("x", "City"))
         bad_cache.write_text(json.dumps({"x:City": "not-a-dict"}), encoding="utf-8")

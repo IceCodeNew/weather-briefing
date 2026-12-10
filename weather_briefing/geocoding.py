@@ -5,7 +5,6 @@ import json
 import logging
 import re
 import time
-from collections.abc import Sequence
 from dataclasses import asdict, replace
 from typing import TYPE_CHECKING, Any, NoReturn, Protocol
 
@@ -20,7 +19,7 @@ NOMINATIM_USER_AGENT = f"weather-briefing/{__version__} (+https://github.com/Ice
 OPEN_METEO_GEOCODING_BASE_URL = "https://geocoding-api.open-meteo.com"
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Sequence
     from pathlib import Path
 
 _LOGGER = logging.getLogger("weather_briefing.geocoding")
@@ -114,8 +113,8 @@ def _select_candidate(  # noqa: PLR0913
     name: str,
     *,
     attempt: int = 1,
-    describe: Callable[[dict[str, Any]], str],
-) -> dict[str, Any] | None:
+    describe: Callable[[dict[Any, Any]], str],
+) -> dict[Any, Any] | None:
     if not isinstance(results, list):
         match, count, outcome = None, 0, "invalid-response"
     else:
@@ -296,14 +295,12 @@ class NominatimGeocodingProvider:
 class CachedLocationResolver:
     def __init__(
         self,
-        providers: GeocodingProvider | Sequence[GeocodingProvider],
+        providers: Sequence[GeocodingProvider],
         cache_path: Path,
         *,
         reverse_provider: NominatimGeocodingProvider | None = None,
     ) -> None:
-        self._providers: tuple[GeocodingProvider, ...] = (
-            tuple(providers) if isinstance(providers, Sequence) else (providers,)
-        )
+        self._providers = tuple(providers)
         if not self._providers:
             msg = "At least one geocoding provider is required"
             raise ValueError(msg)

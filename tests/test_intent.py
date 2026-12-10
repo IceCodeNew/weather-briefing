@@ -349,7 +349,9 @@ async def test_intent_briefing_gating_silent_final_window_and_manual_run_now(
     def handle_llm(kwargs: dict[str, object], _call: int) -> dict[str, object]:
         messages = kwargs["messages"]
         assert isinstance(messages, list)
-        user_content = str(messages[-1]["content"])
+        last = messages[-1]
+        assert isinstance(last, dict)
+        user_content = str(last.get("content", ""))
         if "should_notify" in user_content:
             return {"should_notify": False}
         return _valid_briefing_json("weather:open-meteo")
@@ -683,7 +685,9 @@ async def test_intent_service_status_baseline_gating_translation_and_partial_ret
     def handle_llm(kwargs: dict[str, object], _call: int) -> dict[str, object]:
         messages = kwargs["messages"]
         assert isinstance(messages, list)
-        user_msg = str(messages[-1]["content"])
+        last = messages[-1]
+        assert isinstance(last, dict)
+        user_msg = str(last.get("content", ""))
         if "should_notify" in user_msg:
             return {"should_notify": True}
         return {"title": "API 错误上升", "body": "正在调查错误率上升。"}

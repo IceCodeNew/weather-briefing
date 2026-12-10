@@ -172,7 +172,7 @@ async def test_briefing_service_discards_stale_observation_validates_advice_and_
             # Stale air quality doc was dropped from current context_documents
             raw_ctx = seen_payloads[0]["context_documents"]
             assert isinstance(raw_ctx, list)
-            ctx_ids = [d["source_id"] for d in raw_ctx]
+            ctx_ids = [d.get("source_id") for d in raw_ctx if isinstance(d, dict)]
             assert "air-quality:stale" not in ctx_ids
             assert "allergen:open-meteo" in ctx_ids
 
