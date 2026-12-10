@@ -381,11 +381,11 @@ class QWeatherProvider:
                 if (
                     not isinstance(days, list)
                     or forecast_index >= len(days)
-                    or not _is_string_keyed_dict(days[forecast_index])
+                    or not _is_string_keyed_dict(day_payload := days[forecast_index])
                 ):
                     msg = "daily air-quality forecast is unavailable"
                     raise ValueError(msg)  # noqa: TRY301
-                payload = days[forecast_index]
+                payload = day_payload
                 effective_at = parse_datetime_with_default_timezone(
                     str(payload["forecastStartTime"]),
                     "Asia/Shanghai",
