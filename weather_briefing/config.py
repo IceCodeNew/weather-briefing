@@ -16,16 +16,18 @@ from apscheduler.triggers.cron import CronTrigger
 from soupsieve import SelectorSyntaxError
 from soupsieve import compile as compile_selector
 
-from .data.service_endpoints import BARK_BASE_URL
-from .delivery import BARK_DEFAULT_LLM_MAX_OUTPUT_TOKENS, BARK_MAX_MESSAGE_LENGTH
-from .languages import normalize_language_tag
+from .delivery import BARK_BASE_URL, BARK_DEFAULT_LLM_MAX_OUTPUT_TOKENS, BARK_MAX_MESSAGE_LENGTH
+from .i18n import normalize_language_tag
 from .llm import UNSUPPORTED_DEFAULT_HEADER_PROVIDERS, UNSUPPORTED_JSON_OBJECT_PROVIDERS
-from .models import FeedConfig, LocationSpec, ResolvedLocation, normalize_jma_office_code
-from .registries import (
+from .models import (
     LOCAL_WEATHER_CAPABILITY_PROVIDERS,
+    FeedConfig,
+    LocationSpec,
     PublisherName,
+    ResolvedLocation,
     ServiceStatusProviderName,
     WeatherProviderName,
+    normalize_jma_office_code,
 )
 
 if TYPE_CHECKING:

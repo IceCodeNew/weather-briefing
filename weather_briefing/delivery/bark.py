@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from weather_briefing.api_client import api_call_extensions
-from weather_briefing.data.service_endpoints import BARK_BASE_URL
 
 from .base import (
     BARK_MAX_MESSAGE_LENGTH,
@@ -19,6 +18,8 @@ from .base import (
     publish_chunks,
     split_plain_message,
 )
+
+BARK_BASE_URL = "https://api.day.app"
 
 if TYPE_CHECKING:
     from collections.abc import Mapping

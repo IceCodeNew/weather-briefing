@@ -10,8 +10,7 @@ import httpx
 import jwt
 
 from weather_briefing.api_client import api_call_extensions
-from weather_briefing.languages import LanguageSupport, localized_labels
-from weather_briefing.localization import localization_table
+from weather_briefing.i18n import LanguageSupport, localization_table, localized_labels
 from weather_briefing.models import AirQualitySnapshot, AirQualityTimeKind, WeatherContextSnapshot
 from weather_briefing.time_utils import parse_datetime_with_default_timezone
 

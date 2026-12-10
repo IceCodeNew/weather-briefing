@@ -10,9 +10,13 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 import httpx
 
+from . import __version__
 from .api_client import api_call_extensions
-from .data.service_endpoints import NOMINATIM_BASE_URL, NOMINATIM_USER_AGENT, OPEN_METEO_GEOCODING_BASE_URL
 from .models import LocationResolution, LocationSpec, ResolvedLocation
+
+NOMINATIM_BASE_URL = "https://nominatim.openstreetmap.org"
+NOMINATIM_USER_AGENT = f"weather-briefing/{__version__} (+https://github.com/IceCodeNew/weather-briefing)"
+OPEN_METEO_GEOCODING_BASE_URL = "https://geocoding-api.open-meteo.com"
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence

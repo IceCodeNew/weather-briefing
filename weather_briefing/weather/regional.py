@@ -7,12 +7,14 @@ import httpx
 import pendulum
 
 from weather_briefing.api_client import api_call_extensions
-from weather_briefing.data.service_endpoints import JMA_FORECAST_BASE_URL, NEA_BASE_URL
-from weather_briefing.languages import LanguageSupport
+from weather_briefing.i18n import LanguageSupport
 from weather_briefing.models import WeatherContextSnapshot, normalize_jma_office_code
 from weather_briefing.time_utils import parse_datetime_with_default_timezone
 
 from .base import RegionalWeatherProviderError, _safe_provider_error
+
+JMA_FORECAST_BASE_URL = "https://www.jma.go.jp/bosai/forecast/data/forecast"
+NEA_BASE_URL = "https://api-open.data.gov.sg"
 
 JMA_LANGUAGE_SUPPORT = LanguageSupport.fixed("ja")
 NEA_LANGUAGE_SUPPORT = LanguageSupport.fixed("en")

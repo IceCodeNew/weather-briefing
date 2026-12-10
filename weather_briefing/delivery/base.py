@@ -8,8 +8,7 @@ from typing import TYPE_CHECKING, Protocol
 
 import httpx
 
-from weather_briefing.models import RenderedTextDiagnostics  # noqa: TC001
-from weather_briefing.registries import PublisherName
+from weather_briefing.models import PublisherName, RenderedTextDiagnostics
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable

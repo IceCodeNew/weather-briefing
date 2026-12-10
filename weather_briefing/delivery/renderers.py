@@ -5,8 +5,7 @@ from typing import TYPE_CHECKING, Protocol, TypeVar
 
 from bs4 import BeautifulSoup
 
-from weather_briefing.languages import LanguageSupport
-from weather_briefing.localization import localization_table
+from weather_briefing.i18n import LanguageSupport, localization_table
 from weather_briefing.models import (
     Advice,
     Article,

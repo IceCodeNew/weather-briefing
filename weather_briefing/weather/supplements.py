@@ -6,14 +6,14 @@ from typing import TYPE_CHECKING, Protocol
 import httpx
 
 from weather_briefing.api_client import api_call_extensions
-from weather_briefing.data.service_endpoints import AQICN_BASE_URL
-from weather_briefing.languages import localized_labels
-from weather_briefing.localization import localization_table
+from weather_briefing.i18n import localization_table, localized_labels
 from weather_briefing.models import AirQualitySnapshot, AirQualityTimeKind, AllergenSnapshot, SourceDocument
 from weather_briefing.time_utils import parse_datetime_with_default_timezone
 
 if TYPE_CHECKING:
     import pendulum
+
+AQICN_BASE_URL = "https://api.waqi.info"
 
 _AQ_LABELS = localization_table("air_quality")
 _ALLERGEN_LABELS = localization_table("allergen")

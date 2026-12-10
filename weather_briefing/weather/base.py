@@ -9,10 +9,13 @@ from typing import TYPE_CHECKING, Protocol, TypeGuard
 
 import httpx
 
-from weather_briefing.languages import localized_labels
-from weather_briefing.localization import localization_table
-from weather_briefing.models import SourceDocument, WeatherContextSnapshot
-from weather_briefing.registries import LOCAL_WEATHER_CAPABILITY_PROVIDERS, WeatherProviderName
+from weather_briefing.i18n import localization_table, localized_labels
+from weather_briefing.models import (
+    LOCAL_WEATHER_CAPABILITY_PROVIDERS,
+    SourceDocument,
+    WeatherContextSnapshot,
+    WeatherProviderName,
+)
 from weather_briefing.time_utils import datetime_timezone_specifier
 
 from .supplements import (

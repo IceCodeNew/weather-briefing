@@ -7,8 +7,7 @@ from typing import TYPE_CHECKING
 import httpx
 
 from weather_briefing.api_client import api_call_extensions
-from weather_briefing.data.service_endpoints import OPEN_METEO_AIR_QUALITY_BASE_URL, OPEN_METEO_WEATHER_BASE_URL
-from weather_briefing.languages import LanguageSupport
+from weather_briefing.i18n import LanguageSupport
 from weather_briefing.models import (
     AirQualitySnapshot,
     AirQualityTimeKind,
@@ -23,6 +22,9 @@ from .supplements import POLLEN_TYPES, allergen_guidance, health_guidance
 
 if TYPE_CHECKING:
     import pendulum
+
+OPEN_METEO_AIR_QUALITY_BASE_URL = "https://air-quality-api.open-meteo.com"
+OPEN_METEO_WEATHER_BASE_URL = "https://api.open-meteo.com"
 
 _LOGGER = logging.getLogger("weather_briefing.weather_context")
 OPEN_METEO_LANGUAGE_SUPPORT = LanguageSupport.fixed("en")

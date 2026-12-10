@@ -11,21 +11,24 @@ import pendulum
 from bs4 import BeautifulSoup, Tag
 
 from weather_briefing.api_client import api_call_extensions
-from weather_briefing.data.service_endpoints import (
-    ANTHROPIC_STATUS_FEED_URL,
-    ANTHROPIC_STATUS_PAGE_URL,
-    DEEPSEEK_STATUS_FEED_URL,
-    DEEPSEEK_STATUS_PAGE_URL,
-    KIMI_STATUS_FEED_URL,
-    KIMI_STATUS_PAGE_URL,
-    OPENAI_STATUS_FEED_URL,
-    OPENAI_STATUS_PAGE_URL,
+from weather_briefing.models import (
+    ServiceStatusMessage,
+    ServiceStatusProviderName,
+    ServiceStatusSnapshot,
+    ServiceSurface,
 )
-from weather_briefing.models import ServiceStatusMessage, ServiceStatusSnapshot, ServiceSurface
-from weather_briefing.registries import ServiceStatusProviderName
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+ANTHROPIC_STATUS_FEED_URL = "https://status.claude.com/history.rss"
+ANTHROPIC_STATUS_PAGE_URL = "https://status.claude.com"
+DEEPSEEK_STATUS_FEED_URL = "https://status.deepseek.com/history.rss"
+DEEPSEEK_STATUS_PAGE_URL = "https://status.deepseek.com"
+KIMI_STATUS_FEED_URL = "https://status.moonshot.cn/history.rss"
+KIMI_STATUS_PAGE_URL = "https://status.moonshot.cn"
+OPENAI_STATUS_FEED_URL = "https://status.openai.com/history.rss"
+OPENAI_STATUS_PAGE_URL = "https://status.openai.com"
 
 _STATUS_PREFIX = re.compile(r"^status\s*:\s*", re.IGNORECASE)
 _WEB_MARKERS = ("web", ".ai", "chat", "console", "portal", "sign in", "search")
