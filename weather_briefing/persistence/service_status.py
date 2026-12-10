@@ -15,7 +15,7 @@ if TYPE_CHECKING:
 
     import pendulum
 
-    from weather_briefing.service_status.models import ServiceStatusMessage
+    from weather_briefing.models import ServiceStatusMessage
 
 
 @dataclass(frozen=True, slots=True)

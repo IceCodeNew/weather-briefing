@@ -133,11 +133,30 @@ class BriefingRecord:
 
 
 class ServiceSurface(StrEnum):
-    """Distinguish user-facing web services from programmatic APIs."""
-
     WEB = "web"
     API = "api"
     OTHER = "other"
+
+
+@dataclass(frozen=True, slots=True)
+class ServiceStatusMessage:
+    incident_id: str
+    revision_id: str
+    title: str
+    status: str
+    body: str
+    url: str
+    published_at: pendulum.DateTime
+    surfaces: tuple[ServiceSurface, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ServiceStatusSnapshot:
+    source_id: str
+    source_name: str
+    source_url: str
+    observed_at: pendulum.DateTime
+    messages: tuple[ServiceStatusMessage, ...]
 
 
 class AirQualityTimeKind(StrEnum):

@@ -1,7 +1,6 @@
-"""Stateful notification orchestration for official service-status messages."""
-
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from typing import TYPE_CHECKING, Protocol
@@ -9,15 +8,14 @@ from typing import TYPE_CHECKING, Protocol
 from weather_briefing.llm import LLMError
 from weather_briefing.notification_decision import NotificationDecisionModel, assess_service_status_notification
 
-from .collection import collect_service_status
-
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     import pendulum
 
-    from weather_briefing.persistence.service_status import ServiceStatusMessageState
-
-    from .models import ServiceStatusMessage, ServiceStatusSnapshot
-    from .statuspage import ServiceStatusProvider
+    from weather_briefing.delivery import DeliveryProvider
+    from weather_briefing.models import ServiceStatusMessage, ServiceStatusSnapshot
+    from weather_briefing.persistence.service_status import SQLiteServiceStatusStore
 
 _LOGGER = logging.getLogger("weather_briefing.service_status")
 _LETTER = re.compile(r"[^\W\d_]", re.UNICODE)
@@ -26,110 +24,51 @@ _HAN = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]")
 _KANA = re.compile(r"[\u3040-\u30ff]")
 
 
-class ServiceStatusStateStore(Protocol):
-    """Persist observed and successfully handled official messages."""
-
-    def service_status_message_state(
-        self,
-        source_id: str,
-        incident_id: str,
-    ) -> ServiceStatusMessageState | None:
-        """Return the durable state for one incident."""
-        ...
-
-    def observe_service_status_message(
-        self,
-        source_id: str,
-        message: ServiceStatusMessage,
-    ) -> None:
-        """Record an official message before evaluating or delivering it."""
-        ...
-
-    def mark_service_status_message_handled(
-        self,
-        source_id: str,
-        message: ServiceStatusMessage,
-        handled_at: pendulum.DateTime,
-    ) -> None:
-        """Record successful delivery or an intentional skip."""
-        ...
-
-    def mark_service_status_message_decided(
-        self,
-        source_id: str,
-        incident_id: str,
-        revision_id: str,
-        *,
-        should_notify: bool,
-    ) -> None:
-        """Persist one notification-value decision."""
-        ...
-
-    def service_status_delivered_publishers(
-        self,
-        source_id: str,
-        incident_id: str,
-        revision_id: str,
-    ) -> frozenset[str]:
-        """Return publisher IDs already sent this revision."""
-        ...
-
-    def mark_service_status_message_delivered(
-        self,
-        source_id: str,
-        incident_id: str,
-        revision_id: str,
-        publisher_id: str,
-        delivered_at: pendulum.DateTime,
-    ) -> None:
-        """Record one successful publisher delivery."""
-        ...
+class ServiceStatusProvider(Protocol):
+    async def fetch(self) -> ServiceStatusSnapshot: ...
 
 
 class ServiceStatusTranslator(Protocol):
-    """Translate an official message only when its language requires it."""
-
-    async def translate_service_status(
-        self,
-        title: str,
-        body: str,
-        target_language: str,
-    ) -> tuple[str, str]:
-        """Return a faithful translated title and body."""
-        ...
+    async def translate_service_status(self, title: str, body: str, target_language: str) -> tuple[str, str]: ...
 
 
-class ServiceStatusDelivery(Protocol):
-    """Publish one official status message."""
-
-    async def publish_alert(self, title: str, body: str) -> None:
-        """Deliver a status notification."""
-        ...
+async def collect_service_status(providers: Sequence[ServiceStatusProvider]) -> tuple[ServiceStatusSnapshot, ...]:
+    results = await asyncio.gather(*(p.fetch() for p in providers), return_exceptions=True)
+    snapshots: list[ServiceStatusSnapshot] = []
+    pending_cancellation: BaseException | None = None
+    for result in results:
+        if isinstance(result, BaseException):
+            if not isinstance(result, Exception):
+                pending_cancellation = pending_cancellation or result
+                continue
+            _LOGGER.warning("Service-status provider failed: %s", result)
+            continue
+        snapshots.append(result)
+    if pending_cancellation is not None:
+        raise pending_cancellation
+    _LOGGER.info("Fetched %d/%d service-status source(s)", len(snapshots), len(providers))
+    return tuple(snapshots)
 
 
 class ServiceStatusMonitor:
-    """Evaluate and publish meaningful revisions of official incident messages."""
-
     def __init__(  # noqa: PLR0913
         self,
-        providers: tuple[ServiceStatusProvider, ...],
-        state: ServiceStatusStateStore,
-        deliveries: tuple[tuple[str, ServiceStatusDelivery], ...],
+        providers: Sequence[ServiceStatusProvider],
+        state: SQLiteServiceStatusStore,
+        deliveries: Sequence[tuple[str, DeliveryProvider]],
         decision_provider: NotificationDecisionModel,
         translator: ServiceStatusTranslator | None = None,
         *,
         language: str = "en",
     ) -> None:
-        """Configure providers, durable state, notification policy, and delivery."""
-        self._providers = providers
+        self._providers = tuple(providers)
         self._state = state
-        self._deliveries = deliveries
+        self._deliveries = tuple(deliveries)
         self._decision_provider = decision_provider
         self._translator = translator
         self._language = language
 
     async def run(self, now: pendulum.DateTime) -> int:
-        """Publish meaningful changed messages, returning the delivery-event count."""
         snapshots = await collect_service_status(self._providers)
         published = 0
         for snapshot in snapshots:
@@ -156,7 +95,7 @@ class ServiceStatusMonitor:
             return False
         self._state.observe_service_status_message(snapshot.source_id, message)
         if previous is None and message.status == "resolved":
-            self._mark_handled(snapshot, message, now)
+            self._state.mark_service_status_message_handled(snapshot.source_id, message, now)
             return False
         if (
             previous is not None
@@ -178,7 +117,7 @@ class ServiceStatusMonitor:
                 should_notify=should_notify,
             )
         if not should_notify:
-            self._mark_handled(snapshot, message, now)
+            self._state.mark_service_status_message_handled(snapshot.source_id, message, now)
             return False
         title, body = await self._localized_message(message)
         rendered_body = f"{body}\n\n{message.url}"
@@ -198,26 +137,14 @@ class ServiceStatusMonitor:
                 publisher_id,
                 now,
             )
-        self._mark_handled(snapshot, message, now)
-        return True
-
-    def _mark_handled(
-        self,
-        snapshot: ServiceStatusSnapshot,
-        message: ServiceStatusMessage,
-        now: pendulum.DateTime,
-    ) -> None:
         self._state.mark_service_status_message_handled(snapshot.source_id, message, now)
+        return True
 
     async def _localized_message(self, message: ServiceStatusMessage) -> tuple[str, str]:
         if self._translator is None or official_message_matches(message, self._language):
             return message.title, message.body
         try:
-            return await self._translator.translate_service_status(
-                message.title,
-                message.body,
-                self._language,
-            )
+            return await self._translator.translate_service_status(message.title, message.body, self._language)
         except LLMError as exc:
             _LOGGER.warning(
                 "Service-status translation failed; using the official original text error_type=%s",
@@ -227,7 +154,6 @@ class ServiceStatusMonitor:
 
 
 def official_message_matches(message: ServiceStatusMessage, target_language: str) -> bool:
-    """Forward English or target-language official text without translation."""
     text = f"{message.title}\n{message.body}"
     if _looks_english(message.body) or _looks_english(text):
         return True
@@ -241,7 +167,6 @@ def official_message_matches(message: ServiceStatusMessage, target_language: str
 def _looks_english(text: str) -> bool:
     letters = len(_LETTER.findall(text))
     ascii_letters = len(_ASCII_LETTER.findall(text))
-    non_ascii_letters = letters - ascii_letters
-    if non_ascii_letters == 0:
+    if letters == ascii_letters:
         return ascii_letters > 0
     return ascii_letters >= 20 and ascii_letters / letters >= 0.75  # noqa: PLR2004

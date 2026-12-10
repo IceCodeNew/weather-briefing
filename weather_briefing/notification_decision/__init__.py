@@ -5,9 +5,8 @@ from importlib import resources
 from typing import TYPE_CHECKING, Protocol
 
 if TYPE_CHECKING:
-    from weather_briefing.models import BriefingResult
+    from weather_briefing.models import BriefingResult, ServiceStatusMessage, ServiceStatusSnapshot
     from weather_briefing.persistence.service_status import ServiceStatusMessageState
-    from weather_briefing.service_status.models import ServiceStatusMessage, ServiceStatusSnapshot
 
 _ARTICLE_KEYS = ("source_id", "publisher", "title", "published_at", "verbatim")
 _WARNING_KEYS = ("id", "title", "status", "last_confirmed_at")

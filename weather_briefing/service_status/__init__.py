@@ -1,29 +1,10 @@
-"""Official service-status contracts, adapters, and composition."""
-
-from .collection import collect_service_status
-from .composition import service_status_providers
-from .feed import StatusFeedProvider
-from .models import ServiceStatusMessage, ServiceStatusSnapshot, ServiceSurface
-from .monitor import ServiceStatusMonitor, official_message_matches
-from .providers import (
-    AnthropicStatusProvider,
-    DeepSeekStatusProvider,
-    KimiStatusProvider,
-    OpenAIStatusProvider,
-)
-from .statuspage import ServiceStatusError, ServiceStatusProvider
+from .feed import ServiceStatusError, StatusFeedProvider, service_status_providers
+from .monitor import ServiceStatusMonitor, ServiceStatusProvider, collect_service_status, official_message_matches
 
 __all__ = [
-    "AnthropicStatusProvider",
-    "DeepSeekStatusProvider",
-    "KimiStatusProvider",
-    "OpenAIStatusProvider",
     "ServiceStatusError",
-    "ServiceStatusMessage",
     "ServiceStatusMonitor",
     "ServiceStatusProvider",
-    "ServiceStatusSnapshot",
-    "ServiceSurface",
     "StatusFeedProvider",
     "collect_service_status",
     "official_message_matches",
