@@ -288,7 +288,7 @@ class ServiceStatusMonitor:
                     )
         return published
 
-    async def _process_message(  # noqa: C901
+    async def _process_message(
         self, snapshot: ServiceStatusSnapshot, message: ServiceStatusMessage, now: pendulum.DateTime
     ) -> bool:
         prev = self._state.service_status_message_state(snapshot.source_id, message.incident_id)
@@ -340,9 +340,15 @@ class ServiceStatusMonitor:
                     "Service-status translation failed; using the official original text error_type=%s",
                     type(exc).__name__,
                 )
-        delivered = self._state.service_status_delivered_publishers(
-            snapshot.source_id, message.incident_id, message.revision_id
-        )
+        if not await self._deliver(snapshot.source_id, message, now, title, body):
+            return False
+        self._state.mark_service_status_message_handled(snapshot.source_id, message, now)
+        return True
+
+    async def _deliver(
+        self, source_id: str, message: ServiceStatusMessage, now: pendulum.DateTime, title: str, body: str
+    ) -> bool:
+        delivered = self._state.service_status_delivered_publishers(source_id, message.incident_id, message.revision_id)
         all_delivered = True
         for pub_id, delivery in self._deliveries:
             if pub_id in delivered:
@@ -352,15 +358,13 @@ class ServiceStatusMonitor:
             except Exception as exc:  # noqa: BLE001
                 _LOGGER.warning(
                     "Service-status delivery failed source=%s publisher=%s error_type=%s",
-                    snapshot.source_id,
+                    source_id,
                     pub_id,
                     type(exc).__name__,
                 )
                 all_delivered = False
                 continue
             self._state.mark_service_status_message_delivered(
-                snapshot.source_id, message.incident_id, message.revision_id, pub_id, now
+                source_id, message.incident_id, message.revision_id, pub_id, now
             )
-        if all_delivered:
-            self._state.mark_service_status_message_handled(snapshot.source_id, message, now)
         return all_delivered

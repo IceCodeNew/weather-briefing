@@ -217,7 +217,7 @@ def _coordinate(value: object, limit: int, field: str, loc_id: str) -> float:
     return float(value)
 
 
-def load_locations(path: Path) -> tuple[LocationSpec, ...]:  # noqa: C901
+def load_locations(path: Path) -> tuple[LocationSpec, ...]:
     if not (items := _json_file(path)):
         _fail(f"Configure at least one location in {path}")
     locations: list[LocationSpec] = []

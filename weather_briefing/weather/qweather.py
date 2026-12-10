@@ -149,7 +149,7 @@ def _air_quality(
 
 
 class QWeatherProvider:
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         client: httpx.AsyncClient,
         *,
@@ -233,7 +233,7 @@ class QWeatherProvider:
         except (httpx.HTTPError, jwt.PyJWTError, KeyError, TypeError, ValueError) as exc:
             _fail(f"QWeather {operation} failed: {_safe_provider_error(exc)}")
         air_quality = await self._fetch_air_quality(
-            latitude, longitude, headers, source_url, forecast_date, observed_at
+            latitude, longitude, headers, source_url, forecast_date=forecast_date, observed_at=observed_at
         )
         return WeatherContextSnapshot(
             "weather:qweather",
@@ -292,6 +292,7 @@ class QWeatherProvider:
         longitude: float,
         headers: dict[str, str],
         source_url: str,
+        *,
         forecast_date: pendulum.Date | None,
         observed_at: pendulum.DateTime,
     ) -> AirQualitySnapshot | None:
@@ -330,7 +331,7 @@ class QWeatherProvider:
                     )
                 except ValueError:
                     continue
-                if at.in_timezone(self._location_timezone or observed_at.timezone).date() == forecast_date:
+                if at.in_timezone(self._location_timezone or observed_at.timezone or timezone).date() == forecast_date:
                     return day, at
         msg = "daily air-quality forecast is unavailable for the requested date"
         raise ValueError(msg)

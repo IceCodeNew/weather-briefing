@@ -1198,7 +1198,7 @@ def test_failed_weather_request_keeps_credentials_out_of_cli_logs(
 
 
 @pytest.mark.parametrize(
-    "latitude,longitude", [(True, 2), (1, "2"), (10**400, 2)], ids=["boolean", "numeric-string", "out-of-range"]
+    ("latitude", "longitude"), [(True, 2), (1, "2"), (10**400, 2)], ids=["boolean", "numeric-string", "out-of-range"]
 )
 def test_invalid_coordinates_stop_the_cli_before_a_forecast(
     monkeypatch: pytest.MonkeyPatch,
