@@ -30,7 +30,7 @@ if TYPE_CHECKING:
 
     from .config import Settings
     from .persistence import SQLiteStateStore
-    from .sources import RSSFeedSource
+    from .sources import RSSSource
 
 _LOGGER = logging.getLogger("weather_briefing.service")
 _CURRENT_DOCUMENT_MAX_LAG_HOURS = 2
@@ -39,7 +39,7 @@ SYSTEM_PROMPT = resources.files("weather_briefing.data").joinpath("system_prompt
 
 async def _collect_rss_articles(
     feeds: tuple[FeedConfig, ...],
-    source: RSSFeedSource,
+    source: RSSSource,
     state: SQLiteStateStore,
     now: pendulum.DateTime,
 ) -> tuple[Article, ...]:
@@ -150,7 +150,7 @@ class BriefingService:
         settings: Settings,
         location: ResolvedLocation,
         state: SQLiteStateStore,
-        rss_source: RSSFeedSource,
+        rss_source: RSSSource,
         llm: LLMProvider,
         notification_decisions: NotificationDecisionModel | None = None,
         delivery: DeliveryProvider,

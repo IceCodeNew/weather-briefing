@@ -5,7 +5,7 @@ import time
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from math import isfinite
-from typing import TYPE_CHECKING, Any, Protocol, TypeGuard
+from typing import TYPE_CHECKING, Any, NoReturn, Protocol, TypeGuard
 
 import httpx
 import pendulum
@@ -38,7 +38,7 @@ AQICN_BASE_URL = "https://api.waqi.info"
 JMA_FORECAST_BASE_URL = "https://www.jma.go.jp/bosai/forecast/data/forecast"
 NEA_BASE_URL = "https://api-open.data.gov.sg"
 
-POLLEN_TYPES: tuple[tuple[str, str], ...] = (
+POLLEN_TYPES = (
     ("alder", "Alder"),
     ("birch", "Birch"),
     ("grass", "Grass"),
@@ -105,6 +105,10 @@ class WeatherContextProvider(Protocol):
     async def fetch(self, latitude: float, longitude: float) -> WeatherContextSnapshot: ...
 
 
+def _fail(msg: str) -> NoReturn:
+    raise WeatherContextError(msg)
+
+
 def _band_lookup(value: float, bands: tuple[tuple[float | None, str, str], ...]) -> tuple[str, str]:
     for maximum, category, guidance in bands:
         if maximum is None or value <= maximum:
@@ -154,26 +158,23 @@ def _parse_regional_time(value: object, timezone: str, context: str) -> pendulum
 
 class AQICNProvider:
     def __init__(self, client: httpx.AsyncClient, *, token: str, base_url: str = AQICN_BASE_URL) -> None:
-        self._client = client
-        self._token = token
-        self._base_url = base_url.rstrip("/")
+        self._client, self._token, self._base_url = client, token, base_url.rstrip("/")
 
     async def fetch(self, latitude: float, longitude: float, timezone: str) -> AirQualitySnapshot:
         try:
-            response = await self._client.get(
+            res = await self._client.get(
                 f"{self._base_url}/feed/geo:{latitude};{longitude}/",
                 params={"token": self._token},
                 extensions=api_call_extensions("aqicn", "air-quality"),
             )
-            response.raise_for_status()
-            payload = response.json()
+            res.raise_for_status()
+            payload = res.json()
             if payload.get("status") != "ok":
                 msg = "AQICN returned a non-success status"
                 raise AirQualityError(msg)  # noqa: TRY301
             data = payload["data"]
             aqi = int(data["aqi"])
             pm25_val = data.get("iaqi", {}).get("pm25", {}).get("v")
-            pm25_aqi = round(float(pm25_val)) if pm25_val is not None else None
             city = data["city"]
             observed_at = None
             if (
@@ -182,8 +183,9 @@ class AQICNProvider:
                 and tv.strip()
             ):
                 tz = t.get("tz")
-                default_tz = tz.strip() if isinstance(tz, str) and tz.strip() else timezone
-                observed_at = parse_datetime_with_default_timezone(tv, default_tz, context="AQICN observation time")
+                observed_at = parse_datetime_with_default_timezone(
+                    tv, tz.strip() if isinstance(tz, str) and tz.strip() else timezone, context="AQICN observation time"
+                )
         except AirQualityError:
             raise
         except (httpx.HTTPError, KeyError, TypeError, ValueError):
@@ -191,20 +193,20 @@ class AQICNProvider:
             raise AirQualityError(msg) from None
         category, guidance = health_guidance(aqi)
         return AirQualitySnapshot(
-            source_id="air-quality:aqicn",
-            source_name=str(city.get("name", "AQICN")),
-            source_url=str(city["url"]),
-            effective_at=observed_at,
-            time_kind=AirQualityTimeKind.OBSERVATION,
-            aqi=aqi,
-            aqi_display=str(aqi),
-            aqi_standard="US EPA",
-            pm25_aqi=pm25_aqi,
-            pm25_concentration=None,
-            pm25_unit=None,
-            category=category,
-            health_guidance=guidance,
-            output_language="en",
+            "air-quality:aqicn",
+            str(city.get("name", "AQICN")),
+            str(city["url"]),
+            observed_at,
+            AirQualityTimeKind.OBSERVATION,
+            aqi,
+            str(aqi),
+            "US EPA",
+            round(float(pm25_val)) if pm25_val is not None else None,
+            None,
+            None,
+            category,
+            guidance,
+            "en",
         )
 
 
@@ -216,12 +218,8 @@ def _jma_index(series: dict[Any, Any], forecast_date: pendulum.Date | None) -> i
     for idx, value in enumerate(defines):
         if isinstance(value, str):
             with suppress(ValueError):
-                if (
-                    parse_datetime_with_default_timezone(value, "Asia/Tokyo", context="JMA forecast time")
-                    .in_timezone("Asia/Tokyo")
-                    .date()
-                    == forecast_date
-                ):
+                dt = parse_datetime_with_default_timezone(value, "Asia/Tokyo", context="JMA forecast time")
+                if dt.in_timezone("Asia/Tokyo").date() == forecast_date:
                     return idx
     return None
 
@@ -233,9 +231,7 @@ class JMAJapanForecastProvider:
         if (normalized := normalize_jma_office_code(office_code)) is None:
             msg = "JMA office code must contain six digits"
             raise ValueError(msg)
-        self._client = client
-        self._base_url = base_url.rstrip("/")
-        self._office_code = normalized
+        self._client, self._base_url, self._office_code = client, base_url.rstrip("/"), normalized
 
     async def fetch(self, latitude: float, longitude: float) -> WeatherContextSnapshot:  # noqa: ARG002
         return await self._fetch(None)
@@ -250,18 +246,15 @@ class JMAJapanForecastProvider:
 
     async def _fetch(self, forecast_date: pendulum.Date | None) -> WeatherContextSnapshot:  # noqa: C901
         try:
-            response = await self._client.get(
-                f"{self._base_url}/{self._office_code}.json",
-                extensions=api_call_extensions("jma-jp", "forecast"),
+            res = await self._client.get(
+                f"{self._base_url}/{self._office_code}.json", extensions=api_call_extensions("jma-jp", "forecast")
             )
-            response.raise_for_status()
-            payload = response.json()
+            res.raise_for_status()
+            payload = res.json()
             if not isinstance(payload, list) or not payload or not isinstance(report := payload[0], dict):
-                msg = "JMA forecast must be a non-empty array"
-                raise WeatherContextError(msg)  # noqa: TRY301
+                _fail("JMA forecast must be a non-empty array")
             if not isinstance(time_series := report.get("timeSeries"), list) or not time_series:
-                msg = "JMA forecast contains no time series"
-                raise WeatherContextError(msg)  # noqa: TRY301
+                _fail("JMA forecast contains no time series")
             lines: list[str] = []
             for series in time_series[:2]:
                 if not isinstance(series, dict) or (idx := _jma_index(series, forecast_date)) is None:
@@ -285,72 +278,62 @@ class JMAJapanForecastProvider:
                     if isinstance(winds, list) and idx < len(winds) and isinstance(winds[idx], str) and winds[idx]:
                         lines.append(f"{name}の風: {winds[idx]}")
             if not lines:
-                target = f" for {forecast_date}" if forecast_date is not None else ""
-                msg = f"JMA forecast contains no usable entries{target}"
-                raise WeatherContextError(msg)  # noqa: TRY301
+                _fail(f"JMA forecast contains no usable entries{f' for {forecast_date}' if forecast_date else ''}")
             observed_at = _parse_regional_time(report.get("reportDatetime"), "Asia/Tokyo", "JMA report time")
         except WeatherContextError:
             raise
         except (httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
-            msg = f"JMA forecast failed: {_safe_provider_error(exc)}"
-            raise WeatherContextError(msg) from None
+            _fail(f"JMA forecast failed: {_safe_provider_error(exc)}")
         return WeatherContextSnapshot(
-            source_id="weather:jma-jp",
-            source_name="Japan Meteorological Agency",
-            source_url="https://www.jma.go.jp/bosai/forecast/",
-            observed_at=observed_at,
-            weather_forecast=tuple(lines),
+            "weather:jma-jp",
+            "Japan Meteorological Agency",
+            "https://www.jma.go.jp/bosai/forecast/",
+            observed_at,
+            tuple(lines),
             output_language="ja",
         )
 
 
 class NEASingaporeNowcastProvider:
     def __init__(self, client: httpx.AsyncClient, *, base_url: str = NEA_BASE_URL, api_key: str | None = None) -> None:
-        self._client = client
-        self._base_url = base_url.rstrip("/")
-        self._api_key = api_key
+        self._client, self._base_url, self._api_key = client, base_url.rstrip("/"), api_key
 
     async def fetch(self, latitude: float, longitude: float) -> WeatherContextSnapshot:  # noqa: ARG002
         headers = {"x-api-key": self._api_key} if self._api_key else {}
         try:
-            response = await self._client.get(
+            res = await self._client.get(
                 f"{self._base_url}/v2/real-time/api/two-hr-forecast",
                 headers=headers,
                 extensions=api_call_extensions("nea-sg", "two-hour-nowcast"),
             )
-            response.raise_for_status()
-            payload = response.json()
+            res.raise_for_status()
+            payload = res.json()
             if not isinstance(payload, dict) or not isinstance(data := payload.get("data", payload), dict):
-                msg = "NEA response must be an object"
-                raise WeatherContextError(msg)  # noqa: TRY301
+                _fail("NEA response must be an object")
             if not isinstance(items := data.get("items"), list) or not items or not isinstance(item := items[0], dict):
-                msg = "NEA response contains no item"
-                raise WeatherContextError(msg)  # noqa: TRY301
+                _fail("NEA response contains no item")
             if not isinstance(forecasts := item.get("forecasts"), list) or not forecasts:
-                msg = "NEA nowcast contains no forecasts"
-                raise WeatherContextError(msg)  # noqa: TRY301
+                _fail("NEA nowcast contains no forecasts")
             lines = tuple(
                 f"{(a.strip() if isinstance(a := e.get('area'), str) and a.strip() else 'Singapore')}: {e['forecast']}"
                 for e in forecasts
                 if isinstance(e, dict) and isinstance(e.get("forecast"), str)
             )
             if not lines:
-                msg = "NEA nowcast contains no valid forecast entries"
-                raise WeatherContextError(msg)  # noqa: TRY301
+                _fail("NEA nowcast contains no valid forecast entries")
             observed_at = _parse_regional_time(
                 item.get("timestamp") or item.get("update_timestamp"), "Asia/Singapore", "NEA update time"
             )
         except WeatherContextError:
             raise
         except (httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
-            msg = f"NEA nowcast failed: {_safe_provider_error(exc)}"
-            raise WeatherContextError(msg) from None
+            _fail(f"NEA nowcast failed: {_safe_provider_error(exc)}")
         return WeatherContextSnapshot(
-            source_id="weather:nea-sg-nowcast",
-            source_name="Singapore NEA two-hour nowcast",
-            source_url="https://www.nea.gov.sg/corporate-functions/weather",
-            observed_at=observed_at,
-            weather_forecast=("Next two hours:\n" + "\n".join(lines),),
+            "weather:nea-sg-nowcast",
+            "Singapore NEA two-hour nowcast",
+            "https://www.nea.gov.sg/corporate-functions/weather",
+            observed_at,
+            ("Next two hours:\n" + "\n".join(lines),),
             output_language="en",
         )
 
@@ -367,13 +350,12 @@ def air_quality_to_document(snapshot: AirQualitySnapshot) -> SourceDocument:
     pm25_aqi = lb["unavailable"] if snapshot.pm25_aqi is None else f"{snapshot.pm25_aqi:g}"
     aqi = lb["aqi"].format(aqi=snapshot.aqi_display, standard=snapshot.aqi_standard, category=snapshot.category)
     pm25_idx = lb["pm25_aqi"].format(value=pm25_aqi, standard=snapshot.aqi_standard)
-    pm25 = lb["pm25"].format(concentration=conc)
-    health = lb["health"].format(guidance=snapshot.health_guidance)
+    pm25, health = lb["pm25"].format(concentration=conc), lb["health"].format(guidance=snapshot.health_guidance)
     return SourceDocument(
-        id=snapshot.source_id,
-        name=snapshot.source_name,
-        url=snapshot.source_url,
-        content="\n".join((f"{t_label}{lb['separator']}{effective}", aqi, pm25_idx, pm25, health)),
+        snapshot.source_id,
+        snapshot.source_name,
+        snapshot.source_url,
+        "\n".join((f"{t_label}{lb['separator']}{effective}", aqi, pm25_idx, pm25, health)),
         language=snapshot.output_language,
         history_summary=(
             f"{t_label}{lb['separator']}{effective}\n"
@@ -403,12 +385,12 @@ def allergen_to_document(snapshot: AllergenSnapshot) -> SourceDocument:
         f"{lb['health']}{sep}{snapshot.health_guidance}"
     )
     return SourceDocument(
-        id=snapshot.source_id,
-        name=snapshot.source_name,
-        url=snapshot.source_url,
-        has_allergen_information=True,
+        snapshot.source_id,
+        snapshot.source_name,
+        snapshot.source_url,
+        f"{lb['observed_at']}{sep}{observed}\n{tail}",
         language=snapshot.output_language,
-        content=f"{lb['observed_at']}{sep}{observed}\n{tail}",
+        has_allergen_information=True,
         history_summary=f"{lb['observed_at']}{sep}{observed}\n{lb['count']}{sep}{len(snapshot.levels)}\n{lb['overall']}{sep}{snapshot.overall_category}",
         history_value=tail,
     )
@@ -419,17 +401,16 @@ def snapshot_to_documents(snapshot: WeatherContextSnapshot) -> tuple[SourceDocum
     weather = "\n".join(f"- {item}" for item in snapshot.weather_forecast)
     lifestyle = "\n".join(f"- {item}" for item in snapshot.lifestyle_advice) or lb["unavailable"]
     summary = snapshot.weather_forecast[0] if snapshot.weather_forecast else lb["unavailable"]
-    sep, sec = lb["separator"], lb["section_separator"]
+    sep, sec, obs = lb["separator"], lb["section_separator"], snapshot.observed_at.to_iso8601_string()
     history_value = f"{lb['forecast']}{sec}\n{weather}\n{lb['lifestyle']}{sec}\n{lifestyle}"
-    obs = snapshot.observed_at.to_iso8601_string()
     docs = [
         SourceDocument(
-            id=snapshot.source_id,
-            name=snapshot.source_name,
-            url=snapshot.source_url,
-            has_allergen_information=snapshot.allergen_advice_available,
-            content=f"{lb['updated_at']}{sep}{obs}\n{history_value}",
+            snapshot.source_id,
+            snapshot.source_name,
+            snapshot.source_url,
+            f"{lb['updated_at']}{sep}{obs}\n{history_value}",
             language=snapshot.output_language,
+            has_allergen_information=snapshot.allergen_advice_available,
             history_summary=f"{lb['updated_at']}{sep}{obs}\n{lb['summary']}{sep}{summary}\n{lb['lifestyle_count']}{sep}{len(snapshot.lifestyle_advice)}",
             history_value=history_value,
         )
@@ -442,10 +423,7 @@ def snapshot_to_documents(snapshot: WeatherContextSnapshot) -> tuple[SourceDocum
 
 
 async def fetch_weather_context(
-    provider: WeatherContextProvider,
-    latitude: float,
-    longitude: float,
-    forecast_date: pendulum.Date | None,
+    provider: WeatherContextProvider, latitude: float, longitude: float, forecast_date: pendulum.Date | None
 ) -> WeatherContextSnapshot:
     if forecast_date is None:
         return await provider.fetch(latitude, longitude)
@@ -456,11 +434,7 @@ async def fetch_weather_context(
 
 
 async def _call_logged(
-    name: str,
-    provider: WeatherContextProvider,
-    latitude: float,
-    longitude: float,
-    forecast_date: pendulum.Date | None,
+    name: str, provider: WeatherContextProvider, latitude: float, longitude: float, forecast_date: pendulum.Date | None
 ) -> WeatherContextSnapshot:
     started = time.monotonic()
     _LOGGER.info("Weather API call started provider=%s", name)
@@ -505,11 +479,7 @@ class CapabilityProviderSet:
             raise ValueError(msg)
 
     async def fetch(
-        self,
-        latitude: float,
-        longitude: float,
-        *,
-        forecast_date: pendulum.Date | None = None,
+        self, latitude: float, longitude: float, *, forecast_date: pendulum.Date | None = None
     ) -> WeatherContextSnapshot:
         snapshot: WeatherContextSnapshot | None = None
         for name, provider in self.weather_providers[:-1]:
@@ -517,19 +487,16 @@ class CapabilityProviderSet:
                 snapshot = await _call_logged(name, provider, latitude, longitude, forecast_date)
                 break
         if snapshot is None:
-            last_name, last_provider = self.weather_providers[-1]
-            snapshot = await _call_logged(last_name, last_provider, latitude, longitude, forecast_date)
+            snapshot = await _call_logged(*self.weather_providers[-1], latitude, longitude, forecast_date)
         if snapshot.air_quality is not None or forecast_date is not None:
             return snapshot
         if self.air_quality is None:
-            msg = "Weather source did not provide air quality; configure AQICN_API_TOKEN"
-            raise WeatherContextError(msg)
+            _fail("Weather source did not provide air quality; configure AQICN_API_TOKEN")
         try:
             tz_spec = datetime_timezone_specifier(snapshot.observed_at, context="Weather snapshot time")
             aq = await self.air_quality.fetch(latitude, longitude, tz_spec)
         except AirQualityError:
-            msg = "Weather source did not provide air quality and AQICN fallback failed"
-            raise WeatherContextError(msg) from None
+            _fail("Weather source did not provide air quality and AQICN fallback failed")
         return replace(snapshot, air_quality=aq)
 
     async def fetch_for_date(
@@ -538,11 +505,7 @@ class CapabilityProviderSet:
         return await self.fetch(latitude, longitude, forecast_date=forecast_date)
 
     async def fetch_all(
-        self,
-        latitude: float,
-        longitude: float,
-        *,
-        forecast_date: pendulum.Date | None = None,
+        self, latitude: float, longitude: float, *, forecast_date: pendulum.Date | None = None
     ) -> tuple[WeatherContextSnapshot, ...]:
         snapshots = [await self.fetch(latitude, longitude, forecast_date=forecast_date)]
         for name, provider in self.supplements:
@@ -595,9 +558,7 @@ def build_weather_provider(
 
 
 def weather_context_provider(
-    settings: Settings,
-    client: httpx.AsyncClient,
-    location: ResolvedLocation,
+    settings: Settings, client: httpx.AsyncClient, location: ResolvedLocation
 ) -> CapabilityProviderSet:
     from weather_briefing.config import weather_providers_for  # noqa: PLC0415
 
@@ -607,12 +568,16 @@ def weather_context_provider(
         and WeatherProviderName.NEA_SINGAPORE in settings.weather_providers
         and WeatherProviderName.NEA_SINGAPORE not in names
     ):
-        reason = "missing-country-code" if location.country_code is None else "known-non-singapore-country"
-        _ROOT_LOGGER.warning("Skipping explicit NEA provider reason=%s", reason)
+        _ROOT_LOGGER.warning(
+            "Skipping explicit NEA provider reason=%s",
+            "missing-country-code" if location.country_code is None else "known-non-singapore-country",
+        )
     jma_ok = location.jma_office_code is not None and location.country_code in {None, "JP"}
     if settings.weather_providers is not None and WeatherProviderName.JMA_JAPAN in names and not jma_ok:
-        reason = "missing-jma-office-code" if location.jma_office_code is None else "known-non-japan-country"
-        _ROOT_LOGGER.warning("Skipping explicit JMA provider reason=%s", reason)
+        _ROOT_LOGGER.warning(
+            "Skipping explicit JMA provider reason=%s",
+            "missing-jma-office-code" if location.jma_office_code is None else "known-non-japan-country",
+        )
     main_names = [n for n in names if n not in LOCAL_WEATHER_CAPABILITY_PROVIDERS]
     supp_names = [
         n for n in names if n in LOCAL_WEATHER_CAPABILITY_PROVIDERS and (n != WeatherProviderName.JMA_JAPAN or jma_ok)
@@ -627,6 +592,12 @@ def weather_context_provider(
             settings.qweather_base_url,
         )
     )
+
+    def build(n: str) -> WeatherContextProvider:
+        return build_weather_provider(
+            n, settings, client, location.summary_language, jma_office_code=location.jma_office_code
+        )
+
     main_pairs: list[tuple[str, WeatherContextProvider]] = []
     for name in main_names:
         if name == WeatherProviderName.QWEATHER and not qw_ready:
@@ -634,26 +605,11 @@ def weather_context_provider(
                 msg = "Explicit QWeather provider is missing JWT configuration"
                 raise ValueError(msg)
             continue
-        main_pairs.append(
-            (
-                name,
-                build_weather_provider(
-                    name, settings, client, location.summary_language, jma_office_code=location.jma_office_code
-                ),
-            )
-        )
+        main_pairs.append((name, build(name)))
     if not main_pairs:
         msg = "No configured weather provider is available"
         raise ValueError(msg)
-    supp_pairs = tuple(
-        (
-            name,
-            build_weather_provider(
-                name, settings, client, location.summary_language, jma_office_code=location.jma_office_code
-            ),
-        )
-        for name in supp_names
-    )
+    supp_pairs = tuple((n, build(n)) for n in supp_names)
     _ROOT_LOGGER.info("Weather provider order providers=%s", ",".join(n for n, _ in (*main_pairs, *supp_pairs)))
     aq = AQICNProvider(client, token=settings.aqicn_api_token) if settings.aqicn_api_token else None
     return CapabilityProviderSet(weather_providers=tuple(main_pairs), air_quality=aq, supplements=supp_pairs)

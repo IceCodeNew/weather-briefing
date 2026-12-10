@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 from contextlib import suppress
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NoReturn
 
 import httpx
 
@@ -19,6 +19,7 @@ from weather_briefing.time_utils import parse_datetime_with_default_timezone
 from . import (
     POLLEN_TYPES,
     WeatherContextError,
+    _fail,
     _float_value,
     _is_str_dict,
     _safe_provider_error,
@@ -37,7 +38,7 @@ _DAILY_FIELDS = (
     "precipitation_sum,precipitation_probability_max,wind_speed_10m_max,wind_gusts_10m_max,"
     "wind_direction_10m_dominant,uv_index_max"
 )
-_WMO_CODES: dict[int, str] = {
+_WMO_CODES = {
     0: "Clear sky",
     1: "Mainly clear",
     2: "Partly cloudy",
@@ -69,25 +70,25 @@ _WMO_CODES: dict[int, str] = {
 }
 
 
-class _OpenMeteoResponseError(ValueError):
+class _RespError(ValueError):
     pass
+
+
+def _resp_fail(msg: str) -> NoReturn:
+    raise _RespError(msg)
 
 
 def _series(mapping: dict[str, object], field: str) -> list[object]:
     if field not in mapping:
-        msg = f"daily forecast missing required field: {field}"
-        raise _OpenMeteoResponseError(msg)
+        _resp_fail(f"daily forecast missing required field: {field}")
     if not isinstance(values := mapping[field], list):
-        msg = f"daily forecast field must be an array: {field}"
-        raise _OpenMeteoResponseError(msg)
+        _resp_fail(f"daily forecast field must be an array: {field}")
     return list(values)
 
 
 def _at(mapping: dict[str, object], field: str, index: int) -> object:
-    values = _series(mapping, field)
-    if index >= len(values):
-        msg = f"daily forecast field has no value at index {index}: {field}"
-        raise _OpenMeteoResponseError(msg)
+    if index >= len(values := _series(mapping, field)):
+        _resp_fail(f"daily forecast field has no value at index {index}: {field}")
     return values[index]
 
 
@@ -128,7 +129,7 @@ def _daily_peaks(hourly: dict[str, object]) -> tuple[dict[str, object], dict[str
     allergen: dict[str, object] = {}
     for key, _ in POLLEN_TYPES:
         if isinstance(vals := hourly.get(f"{key}_pollen"), list):
-            peaks = []
+            peaks: list[float] = []
             for i in range(min(len(times), len(vals))):
                 with suppress(TypeError, ValueError):
                     peaks.append(_float_value(vals[i]))
@@ -138,30 +139,28 @@ def _daily_peaks(hourly: dict[str, object]) -> tuple[dict[str, object], dict[str
 
 
 def _parse_air_quality(
-    current: dict[str, object],
-    payload: dict[str, object],
-    time_kind: AirQualityTimeKind,
+    current: dict[str, object], payload: dict[str, object], time_kind: AirQualityTimeKind
 ) -> AirQualitySnapshot | None:
     try:
         aqi = round(_float_value(current["us_aqi"]))
-        category, guidance = health_guidance(aqi)
+        cat, guide = health_guidance(aqi)
         return AirQualitySnapshot(
-            source_id="air-quality:open-meteo",
-            source_name="Open-Meteo",
-            source_url="https://open-meteo.com/en/docs/air-quality-api",
-            effective_at=parse_datetime_with_default_timezone(
+            "air-quality:open-meteo",
+            "Open-Meteo",
+            "https://open-meteo.com/en/docs/air-quality-api",
+            parse_datetime_with_default_timezone(
                 str(current["time"]), str(payload["timezone"]), context="Open-Meteo air-quality update time"
             ),
-            time_kind=time_kind,
-            aqi=aqi,
-            aqi_display=str(aqi),
-            aqi_standard="U.S. AQI",
-            pm25_aqi=round(_float_value(current["us_aqi_pm2_5"])),
-            pm25_concentration=_float_value(current["pm2_5"]),
-            pm25_unit="μg/m³",
-            category=category,
-            health_guidance=guidance,
-            output_language="en",
+            time_kind,
+            aqi,
+            str(aqi),
+            "U.S. AQI",
+            round(_float_value(current["us_aqi_pm2_5"])),
+            _float_value(current["pm2_5"]),
+            "μg/m³",
+            cat,
+            guide,
+            "en",
         )
     except (KeyError, TypeError, ValueError) as exc:
         _LOGGER.warning(
@@ -176,7 +175,7 @@ def _parse_allergen(current: dict[str, object], payload: dict[str, object]) -> A
         if (raw := current.get(f"{key}_pollen")) is not None:
             with suppress(TypeError, ValueError):
                 conc = _float_value(raw)
-                levels.append(AllergenLevel(name=display, category=allergen_guidance(conc)[0], concentration=conc))
+                levels.append(AllergenLevel(display, allergen_guidance(conc)[0], conc))
     if not levels:
         return None
     overall_cat, overall_guide = allergen_guidance(max(lv.concentration for lv in levels))
@@ -185,14 +184,14 @@ def _parse_allergen(current: dict[str, object], payload: dict[str, object]) -> A
         with suppress(TypeError, ValueError):
             observed_at = parse_datetime_with_default_timezone(str(tv), tz, context="Open-Meteo allergen update time")
     return AllergenSnapshot(
-        source_id="allergen:open-meteo",
-        source_name="Open-Meteo / CAMS ENSEMBLE pollen allergens",
-        source_url="https://open-meteo.com/en/docs/air-quality-api",
-        observed_at=observed_at,
-        levels=tuple(levels),
-        overall_category=overall_cat,
-        health_guidance=overall_guide,
-        output_language="en",
+        "allergen:open-meteo",
+        "Open-Meteo / CAMS ENSEMBLE pollen allergens",
+        "https://open-meteo.com/en/docs/air-quality-api",
+        observed_at,
+        tuple(levels),
+        overall_cat,
+        overall_guide,
+        "en",
     )
 
 
@@ -211,11 +210,7 @@ class OpenMeteoProvider:
         self._api_key = api_key
 
     async def fetch(
-        self,
-        latitude: float,
-        longitude: float,
-        *,
-        forecast_date: pendulum.Date | None = None,
+        self, latitude: float, longitude: float, *, forecast_date: pendulum.Date | None = None
     ) -> WeatherContextSnapshot:
         params: dict[str, str | int | float] = {
             "latitude": latitude,
@@ -239,32 +234,27 @@ class OpenMeteoProvider:
             res.raise_for_status()
             payload = res.json()
             if not _is_str_dict(daily := payload["daily"]):
-                msg = "daily forecast must be an object"
-                raise _OpenMeteoResponseError(msg)  # noqa: TRY301
+                _resp_fail("daily forecast must be an object")
             times = _series(daily, "time")
             count = min(2, len(times)) if forecast_date is None else len(times)
-            forecast = tuple(_format_day(daily, i) for i in range(count))
-            if not forecast:
-                msg = "Open-Meteo returned no daily forecast"
-                raise WeatherContextError(msg)  # noqa: TRY301
+            if not (forecast := tuple(_format_day(daily, i) for i in range(count))):
+                _fail("Open-Meteo returned no daily forecast")
             observed_at = parse_datetime_with_default_timezone(
                 str(payload["current"]["time"]), str(payload["timezone"]), context="Open-Meteo weather update time"
             )
         except WeatherContextError:
             raise
-        except _OpenMeteoResponseError as exc:
-            msg = f"Open-Meteo weather forecast parsing failed: {exc}"
-            raise WeatherContextError(msg) from None
+        except _RespError as exc:
+            _fail(f"Open-Meteo weather forecast parsing failed: {exc}")
         except (httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
-            msg = f"Open-Meteo weather forecast failed: {_safe_provider_error(exc)}"
-            raise WeatherContextError(msg) from None
+            _fail(f"Open-Meteo weather forecast failed: {_safe_provider_error(exc)}")
         air_quality, allergen = await self._fetch_air_quality(latitude, longitude, forecast_date)
         return WeatherContextSnapshot(
-            source_id="weather:open-meteo",
-            source_name="Open-Meteo",
-            source_url="https://open-meteo.com/",
-            observed_at=observed_at,
-            weather_forecast=forecast,
+            "weather:open-meteo",
+            "Open-Meteo",
+            "https://open-meteo.com/",
+            observed_at,
+            forecast,
             air_quality=air_quality,
             allergen=allergen,
             output_language="en",
@@ -297,22 +287,18 @@ class OpenMeteoProvider:
                 extensions=api_call_extensions("open-meteo", "air-quality"),
             )
             res.raise_for_status()
-            payload = res.json()
-            if not _is_str_dict(payload):
-                msg = "air-quality response must be an object"
-                raise _OpenMeteoResponseError(msg)
+            if not _is_str_dict(payload := res.json()):
+                _resp_fail("air-quality response must be an object")
             if forecast_date is None:
                 if not _is_str_dict(aq_vals := payload["current"]):
-                    msg = "current air quality must be an object"
-                    raise _OpenMeteoResponseError(msg)
+                    _resp_fail("current air quality must be an object")
                 allergen_vals = aq_vals
             else:
                 if not _is_str_dict(hourly := payload["hourly"]):
-                    msg = "hourly air quality must be an object"
-                    raise _OpenMeteoResponseError(msg)
+                    _resp_fail("hourly air quality must be an object")
                 aq_vals, allergen_vals = _daily_peaks(hourly)
         except (httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
-            reason = str(exc) if isinstance(exc, _OpenMeteoResponseError) else _safe_provider_error(exc)
+            reason = str(exc) if isinstance(exc, _RespError) else _safe_provider_error(exc)
             _LOGGER.warning(
                 "Weather API optional call failed provider=open-meteo operation=air-quality reason=%s", reason
             )
