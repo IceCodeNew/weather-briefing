@@ -326,6 +326,7 @@ async def run(
                             client,
                             loc,
                             configured_providers=settings.weather_providers,
+                            default_timezone=settings.timezone.name,
                             qweather_credentials=qw_creds,
                             nea_api_key=settings.nea_api_key,
                             open_meteo_api_key=settings.open_meteo_api_key,

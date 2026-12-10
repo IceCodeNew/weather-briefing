@@ -1246,3 +1246,79 @@ async def test_diagnostic_expiry_during_generation_keeps_response_out_of_logs(
     assert "Sensitive LLM request diagnostic" in output.err
     assert "Warm and mostly clear today" in output.out
     assert "Warm and mostly clear today" not in output.err
+
+
+async def test_forecast_uses_local_air_quality_day_after_clock_change(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    key = Ed25519PrivateKey.generate().private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
+    )
+    _base_env(
+        monkeypatch,
+        tmp_path,
+        {
+            "BRIEFING_TIMEZONE": "America/New_York",
+            "WEATHER_PROVIDERS": "qweather",
+            "QWEATHER_PROJECT_ID": "test",
+            "QWEATHER_CREDENTIAL_ID": "test",
+            "QWEATHER_PRIVATE_KEY": base64.b64encode(key).decode(),
+            "QWEATHER_API_HOST": "https://example.invalid",
+        },
+    )
+    _write_json(tmp_path / "locations.json", [{"id": "test", "name": "Test", "latitude": 0, "longitude": 0}])
+    monkeypatch.setattr(pendulum, "now", lambda *_a, **_kw: pendulum.datetime(2026, 3, 7, tz="America/New_York"))
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        if request.url.path.startswith("/v7/weather/"):
+            return httpx.Response(
+                200,
+                json={
+                    "code": "200",
+                    "updateTime": "2026-03-07T10:00-05:00",
+                    "daily": [
+                        {
+                            "fxDate": "2026-03-09",
+                            "textDay": "Clear",
+                            "textNight": "Clear",
+                            "tempMin": "1",
+                            "tempMax": "8",
+                            "windDirDay": "E",
+                            "windScaleDay": "1",
+                            "humidity": "40",
+                            "precip": "0",
+                        }
+                    ],
+                },
+            )
+        if request.url.path.startswith("/v7/indices/"):
+            return httpx.Response(200, json={"code": "200", "daily": []})
+        if request.url.path.startswith("/airquality/v1/daily/"):
+            return httpx.Response(
+                200,
+                json={
+                    "days": [
+                        {
+                            "forecastStartTime": "2026-03-09T04:00:00Z",
+                            "indexes": [{"code": "US", "aqi": 90}],
+                            "pollutants": [{"code": "pm2p5"}],
+                        }
+                    ]
+                },
+            )
+        pytest.fail("Unexpected network request")
+
+    def summarize(kwargs: dict[str, Any], _call: int) -> dict[str, object]:
+        payload = json.loads(kwargs["messages"][-1]["content"].split("\n\nReturn only", 1)[0])
+        forecast = _valid_forecast_json("weather:qweather")
+        forecast["conclusions"] = [
+            {"text": doc["content"], "source_ids": [doc["source_id"]]} for doc in payload["context_documents"]
+        ]
+        return forecast
+
+    _patch_network_and_llm(monkeypatch, reply, lambda *_a, **_kw: _FakeAnyLLMClient(summarize))
+    await cli.run("forecast", enforce_window=False, forecast_date="2026-03-09")
+    assert "90" in capsys.readouterr().out

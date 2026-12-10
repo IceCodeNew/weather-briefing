@@ -43,6 +43,7 @@ def weather_context_provider(  # noqa: C901, PLR0913
     location: ResolvedLocation,
     *,
     configured_providers: tuple[str, ...] | None = None,
+    default_timezone: str | None = None,
     qweather_credentials: tuple[str, str, str, int, str] | None = None,
     nea_api_key: str | None = None,
     open_meteo_api_key: str | None = None,
@@ -84,7 +85,7 @@ def weather_context_provider(  # noqa: C901, PLR0913
                 authenticator=auth,
                 base_url=base,
                 output_language=location.summary_language,
-                location_timezone=location.timezone,
+                location_timezone=location.timezone or default_timezone,
             )
         if n == WeatherProviderName.OPEN_METEO:
             return OpenMeteoProvider(client, api_key=open_meteo_api_key)
