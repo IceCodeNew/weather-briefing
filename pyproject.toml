@@ -59,6 +59,14 @@ select = ["ALL"]
 ignore = [
   # The project has no copyright-header policy.
   "CPY001",
+  # Avoid boilerplate docstrings that restate names; keep comments for non-obvious contracts.
+  "D100",
+  "D101",
+  "D102",
+  "D103",
+  "D104",
+  "D105",
+  "D107",
   # These docstring and whitespace rules conflict with Ruff's formatter.
   "W191",
   "E111",
@@ -84,12 +92,6 @@ convention = "google"
 "tests/**" = [
   # pytest is built on `assert`; flagging every assertion adds no signal.
   "S101",
-  # Test functions, helpers, and fixtures do not need docstrings.
-  "D100",
-  "D101",
-  "D102",
-  "D103",
-  "D107",
   # Test functions and helpers do not benefit from annotating every parameter,
   # return type, *args, or **kwargs — fixture types are defined by pytest.
   "ANN001",
