@@ -145,7 +145,10 @@ def _air_quality(
             "Open-Meteo",
             "https://open-meteo.com/en/docs/air-quality-api",
             parse_datetime_with_default_timezone(
-                str(current["time"]), str(payload["timezone"]), context="Open-Meteo air-quality update time"
+                str(current["time"]),
+                str(payload["timezone"]),
+                context="Open-Meteo air-quality update time",
+                utc_offset_seconds=payload.get("utc_offset_seconds"),
             ),
             time_kind,
             str(aqi),
@@ -174,8 +177,16 @@ def _allergen(current: dict[str, object], payload: dict[str, object]) -> Allerge
     overall_cat, overall_guide = allergen_guidance(max(lv.concentration for lv in levels))
     observed_at = None
     if (tv := current.get("time")) is not None and isinstance(tz := payload.get("timezone"), str):
-        with suppress(TypeError, ValueError):
-            observed_at = parse_datetime_with_default_timezone(str(tv), tz, context="Open-Meteo allergen update time")
+        try:
+            observed_at = parse_datetime_with_default_timezone(
+                str(tv),
+                tz,
+                context="Open-Meteo allergen update time",
+                utc_offset_seconds=payload.get("utc_offset_seconds"),
+            )
+        except (TypeError, ValueError) as exc:
+            _log_optional_failure("open-meteo", "allergen", exc)
+            return None
     return AllergenSnapshot(
         "allergen:open-meteo",
         "Open-Meteo / CAMS ENSEMBLE pollen allergens",
@@ -227,7 +238,10 @@ class OpenMeteoProvider:
             if not (forecast := tuple(_format_day(daily, i) for i in range(count))):
                 _fail("Open-Meteo returned no daily forecast")
             observed_at = parse_datetime_with_default_timezone(
-                str(payload["current"]["time"]), str(payload["timezone"]), context="Open-Meteo weather update time"
+                str(payload["current"]["time"]),
+                str(payload["timezone"]),
+                context="Open-Meteo weather update time",
+                utc_offset_seconds=payload.get("utc_offset_seconds"),
             )
         except WeatherContextError:
             raise

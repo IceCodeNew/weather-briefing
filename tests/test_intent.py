@@ -1322,3 +1322,40 @@ async def test_forecast_uses_local_air_quality_day_after_clock_change(
     _patch_network_and_llm(monkeypatch, reply, lambda *_a, **_kw: _FakeAnyLLMClient(summarize))
     await cli.run("forecast", enforce_window=False, forecast_date="2026-03-09")
     assert "90" in capsys.readouterr().out
+
+
+async def test_repeated_local_hour_keeps_distinct_weather_and_air_observations(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _base_env(monkeypatch, tmp_path, {"BRIEFING_TIMEZONE": "America/New_York"})
+    _write_json(tmp_path / "locations.json", [{"id": "test", "name": "Test", "latitude": 0, "longitude": 0}])
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        is_air = request.url.path == "/v1/air-quality"
+        data = _open_meteo_air_quality_json() if is_air else _open_meteo_weather_json()
+        current = data["current"]
+        assert isinstance(current, dict)
+        return httpx.Response(
+            200,
+            json={
+                **data,
+                "current": {**current, "time": "2026-11-01T01:15"},
+                "timezone": "America/New_York",
+                "utc_offset_seconds": -18000 if is_air else -14400,
+            },
+        )
+
+    def summarize(kwargs: dict[str, Any], _call: int) -> dict[str, object]:
+        payload = json.loads(kwargs["messages"][-1]["content"].split("\n\nReturn only", 1)[0])
+        result = _valid_forecast_json("weather:open-meteo", "allergen:open-meteo")
+        result["conclusions"] = [
+            {"text": doc["content"].splitlines()[0], "source_ids": [doc["source_id"]]}
+            for doc in payload["context_documents"]
+        ]
+        return result
+
+    _patch_network_and_llm(monkeypatch, reply, lambda *_a, **_kw: _FakeAnyLLMClient(summarize))
+    await cli.run("forecast", enforce_window=False, at="2026-11-01T08:00:00-05:00")
+    output = capsys.readouterr().out
+    assert "2026-11-01T01:15:00-04:00" in output
+    assert output.count("2026-11-01T01:15:00-05:00") == 2
