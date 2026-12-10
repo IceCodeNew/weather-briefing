@@ -18,7 +18,6 @@ from .api_client import LoggedAsyncClient
 from .command_parser import build_parser
 from .composition.delivery import delivery_provider as _delivery_provider
 from .composition.delivery import delivery_providers as _delivery_providers
-from .composition.llm import llm_provider as _llm_provider
 from .composition.weather import weather_context_provider as _weather_context_provider
 from .config import ConfigurationError, Settings, backfill_location_fields, state_path_from_env
 from .geocoding import (
@@ -29,6 +28,7 @@ from .geocoding import (
     PrecisionReducingGeocodingProvider,
 )
 from .llm import LazyServiceStatusLLM
+from .llm import create_llm_provider as _llm_provider
 from .persistence import locking as persistence_locking
 from .runtime_diagnostics import configure_logging as _configure_logging
 from .runtime_diagnostics import manage_rendered_text_diagnostics as _manage_rendered_text_diagnostics

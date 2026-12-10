@@ -10,12 +10,12 @@ from urllib.parse import urlsplit
 import pendulum
 from any_llm import AnyLLM
 
-from weather_briefing.data.any_llm_compatibility import (
+from weather_briefing.data.bark import BARK_DEFAULT_LLM_MAX_OUTPUT_TOKENS, BARK_MAX_MESSAGE_LENGTH
+from weather_briefing.data.service_endpoints import BARK_BASE_URL
+from weather_briefing.llm import (
     UNSUPPORTED_DEFAULT_HEADER_PROVIDERS,
     UNSUPPORTED_JSON_OBJECT_PROVIDERS,
 )
-from weather_briefing.data.bark import BARK_DEFAULT_LLM_MAX_OUTPUT_TOKENS, BARK_MAX_MESSAGE_LENGTH
-from weather_briefing.data.service_endpoints import BARK_BASE_URL
 from weather_briefing.registries import PublisherName
 
 from .base import ConfigurationError

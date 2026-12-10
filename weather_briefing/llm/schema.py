@@ -1,15 +1,46 @@
-"""Strict structured output schema shared by LLM adapters and domain validation."""
-
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Annotated, Any, Literal, TypeAlias
+import json
+from typing import TYPE_CHECKING, Annotated, Any, Literal, Protocol, TypeAlias, TypeVar
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, ValidationError
 
-from .base import LLMError, LLMRequestError
+from weather_briefing.models import Advice, AdviceTopic, BriefingResult, Conclusion, WeatherWarning
+from weather_briefing.time_utils import require_aware_datetime
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
+
+    import pendulum
+
+_ModelT = TypeVar("_ModelT", bound=BaseModel)
+
+
+class LLMError(RuntimeError):
+    pass
+
+
+class LLMRequestError(LLMError):
+    pass
+
+
+class LLMOutputLimitError(LLMError):
+    pass
+
+
+class LLMProvider(Protocol):
+    async def summarize(self, system_prompt: str, payload: dict[str, object]) -> dict[str, object]: ...
+    async def decide_notification(self, system_prompt: str, payload: dict[str, object]) -> bool: ...
+    async def translate_service_status(self, title: str, body: str, target_language: str) -> tuple[str, str]: ...
+    async def aclose(self) -> None: ...
+
+
+class RenderedTextDiagnostics(Protocol):
+    def rendered_text_logging_enabled(self) -> bool: ...
+
+
+def serialize_llm_payload(payload: object) -> str:
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
 
 def _non_empty(value: str) -> str:
@@ -24,21 +55,15 @@ CitedSourceIds: TypeAlias = Annotated[list[NonEmptyString], Field(min_length=1)]
 
 
 class _StrictLLMPayload(BaseModel):
-    """Reject coercion, defaults, and undeclared fields at the LLM boundary."""
-
     model_config = ConfigDict(extra="forbid", strict=True)
 
 
 class SourcedTextPayload(_StrictLLMPayload):
-    """Describe one source-cited statement in the model response."""
-
     text: NonEmptyString
     source_ids: CitedSourceIds
 
 
 class WarningPayload(_StrictLLMPayload):
-    """Describe one active warning in the model response."""
-
     id: NonEmptyString
     title: NonEmptyString
     status: NonEmptyString
@@ -47,27 +72,19 @@ class WarningPayload(_StrictLLMPayload):
 
 
 class AdvicePayload(SourcedTextPayload):
-    """Describe one categorized lifestyle recommendation."""
-
     topic: Literal["clothing", "dehumidification", "exercise", "mask", "allergen"]
 
 
 class ServiceStatusTranslationOutput(_StrictLLMPayload):
-    """Return one faithful rendering of an official incident update."""
-
     title: NonEmptyString
     body: NonEmptyString
 
 
 class NotificationDecisionOutput(_StrictLLMPayload):
-    """Return an information-type-neutral notification decision."""
-
     should_notify: bool
 
 
 class LLMStructuredOutput(_StrictLLMPayload):
-    """Define the complete, strict response contract requested from every LLM."""
-
     headline: NonEmptyString
     headline_source_ids: CitedSourceIds
     conclusions: list[SourcedTextPayload]
@@ -77,18 +94,19 @@ class LLMStructuredOutput(_StrictLLMPayload):
     advice: list[AdvicePayload]
 
 
+def _schema_error(exc: ValidationError) -> LLMError:
+    location = ".".join(str(part) for part in exc.errors()[0]["loc"])
+    return LLMError(f"LLM response schema validation failed at {location}")
+
+
 def validate_structured_output(payload: Mapping[str, Any]) -> LLMStructuredOutput:
-    """Validate an application-provided structured response."""
     try:
         return LLMStructuredOutput.model_validate(payload)
     except ValidationError as exc:
-        location = ".".join(str(part) for part in exc.errors()[0]["loc"])
-        msg = f"LLM response schema validation failed at {location}"
-        raise LLMError(msg) from exc
+        raise _schema_error(exc) from exc
 
 
-def decode_structured_response(response: object) -> LLMStructuredOutput:
-    """Decode the normalized any-llm response without masking programming errors."""
+def decode_response(response: object, model_cls: type[_ModelT]) -> _ModelT:
     choices = getattr(response, "choices", None)
     if not isinstance(choices, list) or not choices:
         msg = "LLM returned no completion choices"
@@ -98,65 +116,55 @@ def decode_structured_response(response: object) -> LLMStructuredOutput:
         msg = "LLM completion choice is missing a message"
         raise LLMRequestError(msg)
     parsed = getattr(message, "parsed", None)
-    if isinstance(parsed, LLMStructuredOutput):
+    if isinstance(parsed, model_cls):
         return parsed
     content = getattr(message, "content", None)
     if not isinstance(content, str) or not content.strip():
         msg = "LLM returned empty JSON content"
         raise LLMRequestError(msg)
     try:
-        return LLMStructuredOutput.model_validate_json(content)
+        return model_cls.model_validate_json(content)
     except ValidationError as exc:
-        location = ".".join(str(part) for part in exc.errors()[0]["loc"])
-        msg = f"LLM response schema validation failed at {location}"
-        raise LLMError(msg) from exc
+        raise _schema_error(exc) from exc
 
 
-def decode_service_status_translation(response: object) -> ServiceStatusTranslationOutput:
-    """Decode one strict service-status translation response."""
-    choices = getattr(response, "choices", None)
-    if not isinstance(choices, list) or not choices:
-        msg = "LLM returned no completion choices"
-        raise LLMRequestError(msg)
-    message = getattr(choices[0], "message", None)
-    if message is None:
-        msg = "LLM completion choice is missing a message"
-        raise LLMRequestError(msg)
-    parsed = getattr(message, "parsed", None)
-    if isinstance(parsed, ServiceStatusTranslationOutput):
-        return parsed
-    content = getattr(message, "content", None)
-    if not isinstance(content, str) or not content.strip():
-        msg = "LLM returned empty JSON content"
-        raise LLMRequestError(msg)
-    try:
-        return ServiceStatusTranslationOutput.model_validate_json(content)
-    except ValidationError as exc:
-        location = ".".join(str(part) for part in exc.errors()[0]["loc"])
-        msg = f"LLM response schema validation failed at {location}"
-        raise LLMError(msg) from exc
+def parse_result(
+    payload: Mapping[str, Any],
+    now: pendulum.DateTime,
+    valid_source_ids: set[str],
+) -> BriefingResult:
+    require_aware_datetime(now, context="Briefing result time")
+    structured = validate_structured_output(payload)
 
+    def cited(source_ids: list[str]) -> tuple[str, ...]:
+        unknown = set(source_ids) - valid_source_ids
+        if unknown:
+            msg = f"Model cited unknown source IDs: {sorted(unknown)}"
+            raise LLMError(msg)
+        return tuple(source_ids)
 
-def decode_notification_decision(response: object) -> bool:
-    """Decode one strict notification-decision response."""
-    choices = getattr(response, "choices", None)
-    if not isinstance(choices, list) or not choices:
-        msg = "LLM returned no completion choices"
-        raise LLMRequestError(msg)
-    message = getattr(choices[0], "message", None)
-    if message is None:
-        msg = "LLM completion choice is missing a message"
-        raise LLMRequestError(msg)
-    parsed = getattr(message, "parsed", None)
-    if isinstance(parsed, NotificationDecisionOutput):
-        return parsed.should_notify
-    content = getattr(message, "content", None)
-    if not isinstance(content, str) or not content.strip():
-        msg = "LLM returned empty JSON content"
-        raise LLMRequestError(msg)
-    try:
-        return NotificationDecisionOutput.model_validate_json(content).should_notify
-    except ValidationError as exc:
-        location = ".".join(str(part) for part in exc.errors()[0]["loc"])
-        msg = f"LLM response schema validation failed at {location}"
-        raise LLMError(msg) from exc
+    def items(values: list[SourcedTextPayload]) -> tuple[Conclusion, ...]:
+        return tuple(Conclusion(text=v.text, source_ids=cited(v.source_ids)) for v in values)
+
+    return BriefingResult(
+        headline=structured.headline,
+        headline_source_ids=cited(structured.headline_source_ids),
+        conclusions=items(structured.conclusions),
+        active_warnings=tuple(
+            WeatherWarning(
+                id=v.id,
+                title=v.title,
+                status=v.status,
+                detail=v.detail,
+                source_ids=cited(v.source_ids),
+                last_confirmed_at=now,
+            )
+            for v in structured.active_warnings
+        ),
+        resolved_warning_ids=tuple(structured.resolved_warning_ids),
+        advice=tuple(
+            Advice(topic=AdviceTopic(v.topic), text=v.text, source_ids=cited(v.source_ids)) for v in structured.advice
+        ),
+        disaster_tracking=items(structured.disaster_tracking),
+        raw_payload=structured.model_dump(mode="json"),
+    )
