@@ -16,7 +16,7 @@ from bs4 import BeautifulSoup
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from .api_client import api_call_extensions
-from .i18n import LanguageSupport, localization_table
+from .i18n import localization_table, match_language
 from .models import (
     Advice,
     Article,
@@ -38,7 +38,6 @@ _LOGGER = logging.getLogger("weather_briefing.publishers")
 _ItemT = TypeVar("_ItemT")
 _SAFE_REASON = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 _BRIEFING_LABELS = localization_table("briefing")
-_BRIEFING_LANGUAGES = LanguageSupport(default="en", supported=tuple(_BRIEFING_LABELS))
 
 BARK_BASE_URL = "https://api.day.app"
 BARK_MAX_MESSAGE_LENGTH = 650
@@ -116,7 +115,7 @@ class StdoutPublisher:
 
 
 def briefing_labels(language: str) -> Mapping[str, str]:
-    return _BRIEFING_LABELS[_BRIEFING_LANGUAGES.match(language)]
+    return _BRIEFING_LABELS[match_language(language, _BRIEFING_LABELS, "en")]
 
 
 def _ordered_source_ids(result: BriefingResult) -> list[str]:
