@@ -1,24 +1,19 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
 from importlib import resources
 from typing import TYPE_CHECKING, Protocol
 
 if TYPE_CHECKING:
-    from weather_briefing.models import BriefingResult, ServiceStatusMessage, ServiceStatusSnapshot
-    from weather_briefing.persistence import ServiceStatusMessageState
+    from collections.abc import Mapping
+
+    from .models import BriefingResult, ServiceStatusMessage, ServiceStatusSnapshot
+    from .persistence import ServiceStatusMessageState
 
 _ARTICLE_KEYS = ("source_id", "publisher", "title", "published_at", "verbatim")
 _WARNING_KEYS = ("id", "title", "status", "last_confirmed_at")
-
-
-def _load_prompt(filename: str) -> str:
-    pkg = __package__ or "weather_briefing.notification_decision"
-    return resources.files(pkg).joinpath(filename).read_text("utf-8")
-
-
-WEATHER_NOTIFICATION_PROMPT = _load_prompt("weather.txt")
-SERVICE_STATUS_NOTIFICATION_PROMPT = _load_prompt("service_status.txt")
+_DATA = resources.files("weather_briefing.data")
+WEATHER_NOTIFICATION_PROMPT = _DATA.joinpath("notification_weather.txt").read_text("utf-8")
+SERVICE_STATUS_NOTIFICATION_PROMPT = _DATA.joinpath("notification_service_status.txt").read_text("utf-8")
 
 
 class NotificationDecisionModel(Protocol):
@@ -28,7 +23,7 @@ class NotificationDecisionModel(Protocol):
 def _pick_fields(items: object, keys: tuple[str, ...]) -> list[dict[str, object]]:
     if not isinstance(items, list):
         return []
-    return [{k: item[k] for k in keys if k in item} for item in items if isinstance(item, Mapping)]
+    return [{k: item[k] for k in keys if k in item} for item in items if isinstance(item, dict)]
 
 
 def weather_notification_payload(
@@ -39,8 +34,7 @@ def weather_notification_payload(
     previous = previous_candidate_message
     if previous is None and isinstance(recent := briefing_payload.get("recent_briefings"), list):
         previous = next(
-            (item for item in reversed(recent) if isinstance(item, Mapping) and item.get("mode") == "briefing"),
-            None,
+            (item for item in reversed(recent) if isinstance(item, dict) and item.get("mode") == "briefing"), None
         )
     return {
         "mode": briefing_payload["mode"],
@@ -60,28 +54,24 @@ def service_status_notification_payload(
     message: ServiceStatusMessage,
     previous: ServiceStatusMessageState | None,
 ) -> dict[str, object]:
-    previous_message: dict[str, object] | None = None
+    prev_msg: dict[str, object] | None = None
     if (
-        previous is not None
+        previous
         and previous.handled_title is not None
         and previous.handled_status is not None
         and previous.handled_body is not None
     ):
-        previous_message = {
-            "title": previous.handled_title,
-            "status": previous.handled_status,
-            "body": previous.handled_body,
-        }
+        prev_msg = {"title": previous.handled_title, "status": previous.handled_status, "body": previous.handled_body}
         if previous.handled_surfaces is not None:
-            previous_message["surfaces"] = [surface.value for surface in previous.handled_surfaces]
+            prev_msg["surfaces"] = [s.value for s in previous.handled_surfaces]
     return {
         "source": snapshot.source_name,
-        "previous": previous_message,
+        "previous": prev_msg,
         "current": {
             "title": message.title,
             "status": message.status,
             "body": message.body,
-            "surfaces": [surface.value for surface in message.surfaces],
+            "surfaces": [s.value for s in message.surfaces],
             "published_at": message.published_at.to_iso8601_string(),
         },
     }

@@ -18,9 +18,10 @@ from dotenv import load_dotenv
 from . import __version__
 from .api_client import LoggedAsyncClient
 from .config import ConfigurationError, Settings, backfill_location_fields, state_path_from_env
-from .delivery import delivery_provider, delivery_providers
+from .delivery import BarkPublisher, DeliveryProvider, StdoutPublisher, TelegramPublisher
 from .geocoding import create_location_resolver
-from .llm import LazyServiceStatusLLM, create_llm_provider
+from .llm import FallbackLLMProvider, LazyServiceStatusLLM, LLMProvider, create_any_llm_provider
+from .models import PublisherName, RenderedTextDiagnostics
 from .persistence import (
     SQLiteStateStore,
     configure_logging,
@@ -37,6 +38,8 @@ from .weather import weather_context_provider
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+
+    import httpx
 
     from .models import ResolvedLocation
 
@@ -86,8 +89,7 @@ class _VersionAction(argparse.Action):
 
 
 def _diagnostic_duration_seconds(value: str) -> int:
-    match = _DIAGNOSTIC_DURATION_RE.fullmatch(value)
-    if match is None:
+    if (match := _DIAGNOSTIC_DURATION_RE.fullmatch(value)) is None:
         msg = "duration must use a positive value followed by s, m, or h"
         raise argparse.ArgumentTypeError(msg)
     seconds = int(match.group("value")) * {"s": 1, "m": 60, "h": 3600}[match.group("unit")]
@@ -111,18 +113,90 @@ def build_parser() -> argparse.ArgumentParser:
     run_time.add_argument("--date")
     sub.add_parser("daemon")
     sub.add_parser("service-status")
-    diag_p = sub.add_parser("diagnostics").add_subparsers(dest="diagnostics_topic", required=True)
-    rt_actions = diag_p.add_parser("rendered-text").add_subparsers(dest="diagnostics_action", required=True)
+    rt_actions = (
+        sub.add_parser("diagnostics")
+        .add_subparsers(dest="diagnostics_topic", required=True)
+        .add_parser("rendered-text")
+        .add_subparsers(dest="diagnostics_action", required=True)
+    )
     rt_actions.add_parser("enable").add_argument(
-        "--for",
-        dest="duration_seconds",
-        required=True,
-        type=_diagnostic_duration_seconds,
-        metavar="DURATION",
+        "--for", dest="duration_seconds", required=True, type=_diagnostic_duration_seconds, metavar="DURATION"
     )
     rt_actions.add_parser("status")
     rt_actions.add_parser("disable")
     return parser
+
+
+def _build_delivery(
+    settings: Settings,
+    client: httpx.AsyncClient,
+    diagnostics: RenderedTextDiagnostics | None,
+    *,
+    publisher: str | None = None,
+) -> DeliveryProvider:
+    selected = publisher or settings.publisher
+    if selected == PublisherName.STDOUT:
+        return DeliveryProvider("plain", StdoutPublisher(), diagnostics=diagnostics)
+    if selected == PublisherName.TELEGRAM:
+        if not settings.telegram_bot_token or not settings.telegram_chat_id:
+            msg = "Telegram publisher requires TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID"
+            raise ValueError(msg)
+        return DeliveryProvider(
+            "telegram",
+            TelegramPublisher(client, settings.telegram_bot_token, settings.telegram_chat_id, diagnostics),
+            single_message_limit=TelegramPublisher.MAX_MESSAGE_LENGTH,
+            diagnostics=diagnostics,
+        )
+    if selected == PublisherName.BARK:
+        if not settings.bark_device_key:
+            msg = "Bark publisher requires BARK_DEVICE_KEY"
+            raise ValueError(msg)
+        return DeliveryProvider(
+            "bark",
+            BarkPublisher(
+                client,
+                settings.bark_device_key,
+                settings.bark_encryption_key,
+                settings.bark_encryption_iv,
+                diagnostics,
+                base_url=settings.bark_base_url,
+                group=settings.bark_group,
+            ),
+            single_message_limit=BarkPublisher.MAX_MESSAGE_LENGTH,
+            briefing_max_messages=2,
+            diagnostics=diagnostics,
+        )
+    msg = f"Unsupported publisher: {selected}"
+    raise ValueError(msg)
+
+
+async def _build_llm(settings: Settings, diagnostics: RenderedTextDiagnostics | None) -> LLMProvider:
+    primary = create_any_llm_provider(
+        settings.llm_provider,
+        settings.llm_model,
+        settings.llm_max_output_tokens,
+        api_key=settings.api_key,
+        api_base=settings.llm_base_url,
+        extra_headers=settings.llm_extra_headers,
+        diagnostics=diagnostics,
+    )
+    if settings.llm_fallback_provider is None or settings.llm_fallback_model is None:
+        return primary
+    async with AsyncExitStack() as stack:
+        stack.push_async_callback(primary.aclose)
+        fallback = create_any_llm_provider(
+            settings.llm_fallback_provider,
+            settings.llm_fallback_model,
+            settings.llm_max_output_tokens,
+            extra_headers=settings.llm_fallback_extra_headers,
+            diagnostics=diagnostics,
+        )
+        stack.push_async_callback(fallback.aclose)
+        provider = FallbackLLMProvider(
+            primary, fallback, primary_name=settings.llm_provider, fallback_name=settings.llm_fallback_provider
+        )
+        stack.pop_all()
+        return provider
 
 
 def hour_in_cron(hour: int, cron_hour: str) -> bool:
@@ -164,16 +238,16 @@ def _save_resolved_location_fields(settings: Settings, locations: tuple[Resolved
             _LOGGER.info("Saved missing resolved fields to the location configuration")
     except ConfigurationError as exc:
         _LOGGER.warning(
-            "Could not save resolved location fields; continuing without updating %s: %s",
-            settings.locations_path,
-            exc,
+            "Could not save resolved location fields; continuing without updating %s: %s", settings.locations_path, exc
         )
 
 
 def _location_state_path(base_path: Path, location: ResolvedLocation, count: int) -> Path:
-    if count == 1:
-        return base_path
-    return base_path.with_name(f"{base_path.stem}-{location.id}{base_path.suffix or '.sqlite3'}")
+    return (
+        base_path
+        if count == 1
+        else base_path.with_name(f"{base_path.stem}-{location.id}{base_path.suffix or '.sqlite3'}")
+    )
 
 
 def _parse_forecast_date(value: str) -> pendulum.Date:
@@ -220,8 +294,8 @@ async def run(
             client = await stack.enter_async_context(
                 LoggedAsyncClient(timeout=settings.http_timeout_seconds, follow_redirects=True)
             )
-            delivery = delivery_provider(settings, client, diagnostics)
-            llm = await create_llm_provider(settings, diagnostics)
+            delivery = _build_delivery(settings, client, diagnostics)
+            llm = await _build_llm(settings, diagnostics)
             stack.push_async_callback(llm.aclose)
             resolver = create_location_resolver(
                 client, settings.geocoding_cache_path, api_key=settings.geocoding_api_key
@@ -263,11 +337,7 @@ async def run(
                         weather_context_provider=weather_context_provider(settings, client, loc),
                     )
                     body = await service.run(
-                        kind,
-                        now,
-                        forecast_date=target_date,
-                        force_publish=force_pub,
-                        silent=silent,
+                        kind, now, forecast_date=target_date, force_publish=force_pub, silent=silent
                     )
                     if body is not None:
                         _LOGGER.info("Location %s %s published (%d characters)", loc.id, kind, len(body))
@@ -288,13 +358,10 @@ async def run_service_status() -> None:
                 LoggedAsyncClient(timeout=settings.http_timeout_seconds, follow_redirects=True)
             )
             deliveries = tuple(
-                zip(
-                    settings.service_status_publishers,
-                    delivery_providers(settings, client, settings.service_status_publishers, diagnostics),
-                    strict=True,
-                )
+                (pub, _build_delivery(settings, client, diagnostics, publisher=pub))
+                for pub in settings.service_status_publishers
             )
-            status_llm = LazyServiceStatusLLM(lambda: create_llm_provider(settings, diagnostics))
+            status_llm = LazyServiceStatusLLM(lambda: _build_llm(settings, diagnostics))
             stack.push_async_callback(status_llm.aclose)
             with SQLiteStateStore(settings.state_path) as state:
                 monitor = ServiceStatusMonitor(
@@ -351,9 +418,7 @@ def main() -> None:
             asyncio.run(run_service_status())
         elif args.command == "diagnostics":
             manage_rendered_text_diagnostics(
-                state_path_from_env(),
-                args.diagnostics_action,
-                getattr(args, "duration_seconds", None),
+                state_path_from_env(), args.diagnostics_action, getattr(args, "duration_seconds", None)
             )
         else:
             asyncio.run(

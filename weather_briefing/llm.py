@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from contextlib import AsyncExitStack
 from inspect import isawaitable
 from typing import TYPE_CHECKING, Annotated, Any, Literal, Protocol, TypeAlias, TypeVar
 
@@ -19,8 +18,6 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping
 
     import pendulum
-
-    from .config import Settings
 
 _LOGGER = logging.getLogger("weather_briefing.llm")
 _ModelT = TypeVar("_ModelT", bound=BaseModel)
@@ -162,15 +159,12 @@ def decode_response(response: object, model_cls: type[_ModelT]) -> _ModelT:
     if not isinstance(choices, list) or not choices:
         msg = "LLM returned no completion choices"
         raise LLMRequestError(msg)
-    message = getattr(choices[0], "message", None)
-    if message is None:
+    if (message := getattr(choices[0], "message", None)) is None:
         msg = "LLM completion choice is missing a message"
         raise LLMRequestError(msg)
-    parsed = getattr(message, "parsed", None)
-    if isinstance(parsed, model_cls):
+    if isinstance(parsed := getattr(message, "parsed", None), model_cls):
         return parsed
-    content = getattr(message, "content", None)
-    if not isinstance(content, str) or not content.strip():
+    if not isinstance(content := getattr(message, "content", None), str) or not content.strip():
         msg = "LLM returned empty JSON content"
         raise LLMRequestError(msg)
     try:
@@ -219,10 +213,10 @@ def structured_output_request(
         msg = "JSON Object structured output requires a final user message with string content"
         raise ValueError(msg)
     schema = json.dumps(response_format.model_json_schema(), ensure_ascii=False, separators=(",", ":"))
-    prompt_suffix = (
+    suffix = (
         f"\n\nReturn only a JSON object matching this JSON Schema exactly. Do not wrap it in Markdown fences.\n{schema}"
     )
-    return [*messages[:-1], {**messages[-1], "content": content + prompt_suffix}], {"type": "json_object"}
+    return [*messages[:-1], {**messages[-1], "content": content + suffix}], {"type": "json_object"}
 
 
 async def _close_resource(resource: object) -> bool:
@@ -232,8 +226,7 @@ async def _close_resource(resource: object) -> bool:
     if not callable(close):
         return False
     try:
-        res = close()
-        if isawaitable(res):
+        if isawaitable(res := close()):
             await res
     except Exception as exc:  # noqa: BLE001
         _LOGGER.warning(
@@ -263,10 +256,6 @@ class AnyLLMStructuredProvider:
         self._owns_client = owns_client
         self._normalize_completion_errors = normalize_completion_errors
 
-    @property
-    def provider(self) -> str:
-        return self._provider
-
     def _sensitive_enabled(self) -> bool:
         if self._diagnostics is None or not _LOGGER.isEnabledFor(logging.DEBUG):
             return False
@@ -276,19 +265,16 @@ class AnyLLMStructuredProvider:
             _LOGGER.warning("Sensitive LLM diagnostic state check failed", exc_info=True)
             return False
 
-    async def _request(
-        self,
-        system_prompt: str,
-        user_payload: object,
-        model_cls: type[_ModelT],
-    ) -> _ModelT:
+    async def _request(self, system_prompt: str, user_payload: object, model_cls: type[_ModelT]) -> _ModelT:
         temperature, token_cap, label = _REQUEST_OPTIONS[model_cls]
         max_tokens = self._max_output_tokens if token_cap is None else min(self._max_output_tokens, token_cap)
-        messages = [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": serialize_llm_payload(user_payload)},
-        ]
-        req_msgs, req_fmt = structured_output_request(messages, model_cls)
+        req_msgs, req_fmt = structured_output_request(
+            [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": serialize_llm_payload(user_payload)},
+            ],
+            model_cls,
+        )
         extra: dict[str, object] = {"stream": False} if isinstance(self._client, AnyLLM) else {}
         try:
             with api_call_context(self._provider, "chat-completions"):
@@ -339,8 +325,7 @@ class AnyLLMStructuredProvider:
                 system_prompt,
                 payload,
             )
-        parsed = await self._request(system_prompt, payload, LLMStructuredOutput)
-        result = parsed.model_dump(mode="json")
+        result = (await self._request(system_prompt, payload, LLMStructuredOutput)).model_dump(mode="json")
         if log_sensitive:
             _LOGGER.debug(
                 "Sensitive LLM response diagnostic: provider=%s model=%s payload=%r",
@@ -354,12 +339,11 @@ class AnyLLMStructuredProvider:
         return (await self._request(system_prompt, payload, NotificationDecisionOutput)).should_notify
 
     async def translate_service_status(self, title: str, body: str, target_language: str) -> tuple[str, str]:
-        language_name = _TRANSLATION_LANGUAGES.get(target_language)
-        if language_name is None:
+        if (lang_name := _TRANSLATION_LANGUAGES.get(target_language)) is None:
             msg = f"Unsupported service-status translation language: {target_language}"
             raise ValueError(msg)
         prompt = (
-            f"Translate the official service-incident explanation into concise {language_name}. "
+            f"Translate the official service-incident explanation into concise {lang_name}. "
             "Preserve product names, incident facts, status, times, and technical terms. "
             "Do not add analysis, advice, or facts. Return only the requested JSON object."
         )
@@ -369,8 +353,7 @@ class AnyLLMStructuredProvider:
     async def aclose(self) -> None:
         if not self._owns_client or await _close_resource(self._client):
             return
-        attrs = getattr(self._client, "__dict__", None)
-        if not isinstance(attrs, dict):
+        if not isinstance(attrs := getattr(self._client, "__dict__", None), dict):
             return
         seen = {id(self._client)}
         for resource in attrs.values():
@@ -400,13 +383,13 @@ def create_any_llm_provider(  # noqa: PLR0913
     if canonical in UNSUPPORTED_JSON_OBJECT_PROVIDERS:
         msg = f"any-llm provider does not support required JSON Object output: {canonical}"
         raise ValueError(msg)
-    sdk_client = (
-        AnyLLM.create(canonical, api_key=api_key, api_base=api_base, default_headers=extra_headers)
-        if extra_headers
-        else AnyLLM.create(canonical, api_key=api_key, api_base=api_base)
-    )
+    kwargs: dict[str, Any] = {
+        "api_key": api_key,
+        "api_base": api_base,
+        **({"default_headers": extra_headers} if extra_headers else {}),
+    }
     return AnyLLMStructuredProvider(
-        sdk_client,
+        AnyLLM.create(canonical, **kwargs),
         provider=canonical,
         model=model,
         max_output_tokens=max_output_tokens,
@@ -420,10 +403,8 @@ class FallbackLLMProvider:
     # Sticky one-way failover after a primary request error; see docs/notes.md.
 
     def __init__(self, primary: LLMProvider, fallback: LLMProvider, *, primary_name: str, fallback_name: str) -> None:
-        self._primary = primary
-        self._fallback = fallback
-        self._primary_name = primary_name
-        self._fallback_name = fallback_name
+        self._primary, self._fallback = primary, fallback
+        self._primary_name, self._fallback_name = primary_name, fallback_name
         self._using_fallback = False
         self._lock = asyncio.Lock()
 
@@ -496,32 +477,3 @@ class LazyServiceStatusLLM:
     async def aclose(self) -> None:
         if self._provider is not None:
             await self._provider.aclose()
-
-
-async def create_llm_provider(settings: Settings, diagnostics: RenderedTextDiagnostics | None = None) -> LLMProvider:
-    primary = create_any_llm_provider(
-        settings.llm_provider,
-        settings.llm_model,
-        settings.llm_max_output_tokens,
-        api_key=settings.api_key,
-        api_base=settings.llm_base_url,
-        extra_headers=settings.llm_extra_headers,
-        diagnostics=diagnostics,
-    )
-    if settings.llm_fallback_provider is None or settings.llm_fallback_model is None:
-        return primary
-    async with AsyncExitStack() as stack:
-        stack.push_async_callback(primary.aclose)
-        fallback = create_any_llm_provider(
-            settings.llm_fallback_provider,
-            settings.llm_fallback_model,
-            settings.llm_max_output_tokens,
-            extra_headers=settings.llm_fallback_extra_headers,
-            diagnostics=diagnostics,
-        )
-        stack.push_async_callback(fallback.aclose)
-        provider = FallbackLLMProvider(
-            primary, fallback, primary_name=settings.llm_provider, fallback_name=settings.llm_fallback_provider
-        )
-        stack.pop_all()
-        return provider
