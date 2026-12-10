@@ -1,0 +1,3 @@
+# Bark test keys replaced in the fixtures still appear in this historical commit.
+6cea2f6378c1ec4c32200253327caa233cbdb63b:tests/test_config.py:generic-api-key:149
+6cea2f6378c1ec4c32200253327caa233cbdb63b:tests/test_intent.py:generic-api-key:482
