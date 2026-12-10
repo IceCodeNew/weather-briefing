@@ -418,9 +418,10 @@ class FallbackLLMProvider:
             except asyncio.CancelledError as exc:
                 cancelled = cancelled or exc
             except Exception as exc:  # noqa: BLE001
-                if cancelled is None:
-                    errors.append(exc)
+                errors.append(exc)
         if cancelled is not None:
+            for error in errors:
+                _LOGGER.warning("LLM provider cleanup failed during cancellation error_type=%s", type(error).__name__)
             raise cancelled
         if len(errors) == 1:
             raise errors[0]
