@@ -167,7 +167,7 @@ async def publish_chunks(  # noqa: PLR0913
     diagnostics: RenderedTextDiagnostics | None = None,
     send_chunk: Callable[[str], Awaitable[httpx.Response]],
     classify_error: Callable[[httpx.Response], tuple[str, bool]],
-    validate_response: Callable[[httpx.Response], None] | None = None,
+    validate_response: Callable[[httpx.Response], tuple[str, bool] | None] | None = None,
 ) -> None:
     title_len = len(title or "")
     for idx, chunk in enumerate(chunks, start=1):
@@ -177,26 +177,15 @@ async def publish_chunks(  # noqa: PLR0913
                 _LOGGER.debug("Sensitive rendered text diagnostic: stage=%s title=%r body=%r", stage, title, chunk)
             else:
                 _LOGGER.debug("Sensitive rendered text diagnostic: stage=%s body=%r", stage, chunk)
-        payload_len, response = title_len + len(chunk), None
+        payload_len, status_code = title_len + len(chunk), 0
         try:
             response = await send_chunk(chunk)
+            status_code = response.status_code
             response.raise_for_status()
-            if validate_response is not None:
-                validate_response(response)
+            rejection = validate_response(response) if validate_response is not None else None
         except httpx.HTTPStatusError as exc:
-            reason, unavailable = classify_error(exc.response)
-            _LOGGER.warning(
-                "%s delivery rejected index=%d/%d message_visible_characters=%d payload_characters=%d "
-                "status_code=%d reason=%s",
-                platform,
-                idx,
-                len(chunks),
-                visible_length,
-                payload_len,
-                exc.response.status_code,
-                reason,
-            )
-            _fail_delivery(f"{platform} delivery failed ({reason})", reason=reason, channel_unavailable=unavailable)
+            status_code = exc.response.status_code
+            rejection = classify_error(exc.response)
         except httpx.RequestError as exc:
             _LOGGER.info(
                 "%s delivery request failed index=%d/%d message_visible_characters=%d payload_characters=%d reason=%s",
@@ -214,9 +203,23 @@ async def publish_chunks(  # noqa: PLR0913
                 platform,
                 idx,
                 len(chunks),
-                response.status_code if response is not None else 0,
+                status_code,
             )
             _fail_delivery(f"{platform} delivery failed (invalid-response)", reason="invalid-response")
+        if rejection is not None:
+            reason, unavailable = rejection
+            _LOGGER.warning(
+                "%s delivery rejected index=%d/%d message_visible_characters=%d payload_characters=%d "
+                "status_code=%d reason=%s",
+                platform,
+                idx,
+                len(chunks),
+                visible_length,
+                payload_len,
+                status_code,
+                reason,
+            )
+            _fail_delivery(f"{platform} delivery failed ({reason})", reason=reason, channel_unavailable=unavailable)
         _LOGGER.debug("%s chunk accepted: index=%d/%d payload_characters=%d", platform, idx, len(chunks), payload_len)
 
 

@@ -116,6 +116,10 @@ def telegram_error_reason(response: httpx.Response) -> tuple[str, bool]:
         payload = response.json()
     except ValueError:
         payload = None
+    return _rejection_reason(payload, response.status_code)
+
+
+def _rejection_reason(payload: object, code: int) -> tuple[str, bool]:
     if isinstance(payload, dict):
         if isinstance(params := payload.get("parameters"), dict) and type(params.get("migrate_to_chat_id")) is int:
             return "chat-migrated", True
@@ -124,12 +128,15 @@ def telegram_error_reason(response: httpx.Response) -> tuple[str, bool]:
             for marker, reason in _TG_MARKERS:
                 if marker in lowered:
                     return reason, reason in _TG_UNAVAILABLE
-    reason = _TG_STATUS_REASONS.get(response.status_code, "api-error")
+    reason = _TG_STATUS_REASONS.get(code, "api-error")
     return reason, reason in _TG_UNAVAILABLE
 
 
-def _validate_send_message(response: httpx.Response) -> None:
+def _validate_send_message(response: httpx.Response) -> tuple[str, bool] | None:
     payload = response.json()
+    if isinstance(payload, dict) and payload.get("ok") is False:
+        code = payload.get("error_code")
+        return _rejection_reason(payload, code if type(code) is int else response.status_code)
     if (
         not isinstance(payload, dict)
         or payload.get("ok") is not True
@@ -137,6 +144,7 @@ def _validate_send_message(response: httpx.Response) -> None:
         or type(message.get("message_id")) is not int
     ):
         _fail("Telegram response does not confirm message delivery")
+    return None
 
 
 def telegram_delivery(
