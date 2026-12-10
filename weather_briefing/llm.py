@@ -10,7 +10,7 @@ from any_llm import AnyLLM
 from any_llm.exceptions import AnyLLMError, LengthFinishReasonError
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, ValidationError
 
-from .api_client import api_call_context
+from .api_client import api_call_context, sensitive_logging_enabled
 from .models import Advice, AdviceTopic, BriefingResult, Conclusion, RenderedTextDiagnostics, WeatherWarning
 from .time_utils import require_aware_datetime
 
@@ -231,15 +231,6 @@ class AnyLLMStructuredProvider:
         self._max_output_tokens, self._diagnostics = max_output_tokens, diagnostics
         self._owns_client, self._normalize_completion_errors = owns_client, normalize_completion_errors
 
-    def _sensitive_enabled(self) -> bool:
-        if self._diagnostics is None or not _LOGGER.isEnabledFor(logging.DEBUG):
-            return False
-        try:
-            return self._diagnostics.rendered_text_logging_enabled()
-        except Exception:
-            _LOGGER.warning("Sensitive LLM diagnostic state check failed", exc_info=True)
-            return False
-
     async def _request(self, system_prompt: str, user_payload: object, model_cls: type[_ModelT]) -> _ModelT:
         temperature, token_cap, label = _REQUEST_OPTIONS[model_cls]
         max_tokens = self._max_output_tokens if token_cap is None else min(self._max_output_tokens, token_cap)
@@ -283,7 +274,7 @@ class AnyLLMStructuredProvider:
         return decode_response(response, model_cls)
 
     async def summarize(self, system_prompt: str, payload: dict[str, object]) -> dict[str, object]:
-        log_sensitive = self._sensitive_enabled()
+        log_sensitive = sensitive_logging_enabled(self._diagnostics, _LOGGER, "Sensitive LLM")
         _LOGGER.debug(
             "LLM request prepared: provider=%s model=%r max_output_tokens=%d",
             self._provider,
@@ -334,6 +325,20 @@ class AnyLLMStructuredProvider:
                 await _close_resource(resource)
 
 
+def validate_any_llm_provider(provider: str, *, extra_headers: Mapping[str, str] | None = None) -> str:
+    if provider not in AnyLLM.get_supported_providers():
+        _fail_val(f"Unsupported any-llm provider: {provider}")
+    cls = AnyLLM.get_provider_class(provider)
+    canonical = cls.PROVIDER_NAME
+    if not cls.SUPPORTS_COMPLETION:
+        _fail_val(f"any-llm provider does not support completion: {canonical}")
+    if extra_headers and canonical in UNSUPPORTED_DEFAULT_HEADER_PROVIDERS:
+        _fail_val(f"Custom headers are not supported for any-llm provider: {canonical}")
+    if canonical in UNSUPPORTED_JSON_OBJECT_PROVIDERS:
+        _fail_val(f"any-llm provider does not support required JSON Object output: {canonical}")
+    return canonical
+
+
 def create_any_llm_provider(  # noqa: PLR0913
     provider: str,
     model: str,
@@ -344,14 +349,7 @@ def create_any_llm_provider(  # noqa: PLR0913
     extra_headers: Mapping[str, str] | None = None,
     diagnostics: RenderedTextDiagnostics | None = None,
 ) -> AnyLLMStructuredProvider:
-    cls = AnyLLM.get_provider_class(provider)
-    canonical = cls.PROVIDER_NAME
-    if not cls.SUPPORTS_COMPLETION:
-        _fail_val(f"any-llm provider does not support completion: {canonical}")
-    if extra_headers and canonical in UNSUPPORTED_DEFAULT_HEADER_PROVIDERS:
-        _fail_val(f"Custom headers are not supported for any-llm provider: {canonical}")
-    if canonical in UNSUPPORTED_JSON_OBJECT_PROVIDERS:
-        _fail_val(f"any-llm provider does not support required JSON Object output: {canonical}")
+    canonical = validate_any_llm_provider(provider, extra_headers=extra_headers)
     kwargs: dict[str, Any] = {
         "api_key": api_key,
         "api_base": api_base,

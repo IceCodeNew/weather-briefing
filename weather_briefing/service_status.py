@@ -221,18 +221,15 @@ _PROVIDER_SPECS: dict[str, tuple[str, str, Callable[[str], ServiceSurface]]] = {
 
 
 def service_status_providers(names: tuple[str, ...], client: httpx.AsyncClient) -> tuple[StatusFeedProvider, ...]:
-    providers: list[StatusFeedProvider] = []
-    for name in names:
+    def build(name: str) -> StatusFeedProvider:
         if (spec := _PROVIDER_SPECS.get(name)) is None:
             msg = f"Unsupported service-status provider: {name}"
             raise ValueError(msg)
-        pname, feed_url, classifier = spec
-        providers.append(
-            StatusFeedProvider(
-                client, provider_id=name, provider_name=pname, feed_url=feed_url, classify_component=classifier
-            )
+        return StatusFeedProvider(
+            client, provider_id=name, provider_name=spec[0], feed_url=spec[1], classify_component=spec[2]
         )
-    return tuple(providers)
+
+    return tuple(build(n) for n in names)
 
 
 def official_message_matches(message: ServiceStatusMessage, target_language: str) -> bool:

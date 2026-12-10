@@ -15,7 +15,7 @@ import httpx
 from bs4 import BeautifulSoup
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from .api_client import api_call_extensions
+from .api_client import api_call_extensions, sensitive_logging_enabled
 from .i18n import localization_table, match_language
 from .models import Article, BriefingResult, RenderedMessage, RenderedTextDiagnostics, SourceDocument
 
@@ -82,6 +82,10 @@ def _fail(msg: str, cause: Exception | None = None) -> NoReturn:
     if cause is not None:
         raise ValueError(msg) from cause
     raise ValueError(msg)
+
+
+def _fail_delivery(msg: str, *, reason: str, channel_unavailable: bool = False) -> NoReturn:
+    raise DeliveryError(msg, reason=reason, channel_unavailable=channel_unavailable) from None
 
 
 def _plain_msg(body: str, *, title: str | None = None) -> RenderedMessage:
@@ -219,10 +223,7 @@ class _TelegramHTMLChunker(HTMLParser):
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:  # noqa: ARG002
         if self._visible == self._limit:
             self._flush()
-        start_tag = self.get_starttag_text()
-        if start_tag is None:  # pragma: no cover - html.parser contract
-            msg = f"HTML parser returned no start tag text for <{tag}>"
-            raise TypeError(msg)
+        start_tag = self.get_starttag_text() or f"<{tag}>"
         self._parts.append(start_tag)
         self._open_tags.append((tag, start_tag))
 
@@ -269,16 +270,6 @@ class _TelegramHTMLChunker(HTMLParser):
         self._visible = 0
 
 
-def _rendered_text_enabled(diagnostics: RenderedTextDiagnostics | None) -> bool:
-    if diagnostics is None or not _LOGGER.isEnabledFor(logging.DEBUG):
-        return False
-    try:
-        return diagnostics.rendered_text_logging_enabled()
-    except Exception:
-        _LOGGER.warning("Rendered text diagnostic state check failed", exc_info=True)
-        return False
-
-
 async def _publish_chunks(  # noqa: PLR0913
     platform: str,
     chunks: tuple[str, ...],
@@ -290,7 +281,7 @@ async def _publish_chunks(  # noqa: PLR0913
     classify_error: Callable[[httpx.Response], tuple[str, bool]],
     validate_response: Callable[[httpx.Response], None] | None = None,
 ) -> None:
-    log_text, title_len = _rendered_text_enabled(diagnostics), len(title or "")
+    log_text, title_len = sensitive_logging_enabled(diagnostics, _LOGGER, "Rendered text"), len(title or "")
     for idx, chunk in enumerate(chunks, start=1):
         if log_text:
             stage = f"{platform.lower()}-chunk-{idx}-of-{len(chunks)}"
@@ -298,8 +289,7 @@ async def _publish_chunks(  # noqa: PLR0913
                 _LOGGER.debug("Sensitive rendered text diagnostic: stage=%s title=%r body=%r", stage, title, chunk)
             else:
                 _LOGGER.debug("Sensitive rendered text diagnostic: stage=%s body=%r", stage, chunk)
-        payload_len = title_len + len(chunk)
-        response: httpx.Response | None = None
+        payload_len, response = title_len + len(chunk), None
         try:
             response = await send_chunk(chunk)
             response.raise_for_status()
@@ -318,8 +308,7 @@ async def _publish_chunks(  # noqa: PLR0913
                 exc.response.status_code,
                 reason,
             )
-            msg = f"{platform} delivery failed ({reason})"
-            raise DeliveryError(msg, reason=reason, channel_unavailable=unavailable) from None
+            _fail_delivery(f"{platform} delivery failed ({reason})", reason=reason, channel_unavailable=unavailable)
         except httpx.RequestError as exc:
             _LOGGER.info(
                 "%s delivery request failed index=%d/%d message_visible_characters=%d payload_characters=%d reason=%s",
@@ -330,8 +319,7 @@ async def _publish_chunks(  # noqa: PLR0913
                 payload_len,
                 type(exc).__name__,
             )
-            msg = f"{platform} delivery failed (request-error)"
-            raise DeliveryError(msg, reason="request-error") from None
+            _fail_delivery(f"{platform} delivery failed (request-error)", reason="request-error")
         except ValueError:
             _LOGGER.warning(
                 "%s delivery returned an invalid success response index=%d/%d status_code=%d",
@@ -340,8 +328,7 @@ async def _publish_chunks(  # noqa: PLR0913
                 len(chunks),
                 response.status_code if response is not None else 0,
             )
-            msg = f"{platform} delivery failed (invalid-response)"
-            raise DeliveryError(msg, reason="invalid-response") from None
+            _fail_delivery(f"{platform} delivery failed (invalid-response)", reason="invalid-response")
         _LOGGER.debug("%s chunk accepted: index=%d/%d payload_characters=%d", platform, idx, len(chunks), payload_len)
 
 
@@ -449,7 +436,7 @@ class DeliveryProvider:
     async def _dispatch(
         self, stage: str, message: RenderedMessage, *, single_message: bool = False, silent: bool = False
     ) -> None:
-        if _rendered_text_enabled(self.diagnostics):
+        if sensitive_logging_enabled(self.diagnostics, _LOGGER, "Rendered text"):
             _LOGGER.debug("Sensitive rendered text diagnostic: stage=%s body=%r", stage, message.body)
         await self.send(message, single_message=single_message, silent=silent)
 

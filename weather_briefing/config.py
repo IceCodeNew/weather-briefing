@@ -11,7 +11,6 @@ from typing import TYPE_CHECKING, Any, NoReturn
 from urllib.parse import urlsplit
 
 import pendulum
-from any_llm import AnyLLM
 from apscheduler.triggers.cron import CronTrigger
 from soupsieve import SelectorSyntaxError
 from soupsieve import compile as compile_selector
@@ -23,30 +22,25 @@ from .delivery import (
     validate_bark_ascii,
 )
 from .i18n import normalize_language_tag
-from .llm import UNSUPPORTED_DEFAULT_HEADER_PROVIDERS, UNSUPPORTED_JSON_OBJECT_PROVIDERS
+from .llm import validate_any_llm_provider
 from .models import (
-    LOCAL_WEATHER_CAPABILITY_PROVIDERS,
     FeedConfig,
     LocationSpec,
     PublisherName,
-    ResolvedLocation,
     ServiceStatusProviderName,
     WeatherProviderName,
     normalize_jma_office_code,
 )
+from .weather import validate_weather_provider_order
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
 
+    from .models import ResolvedLocation
+
 _HEADER_NAME = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
 _SERVICE_STATUS_LANGUAGES = frozenset({"en", "ja", "zh-CN"})
 _DEFAULT_LLM_MAX_OUTPUT_TOKENS = 8192
-_DEFAULT_WEATHER_PROVIDERS: dict[str, tuple[str, ...]] = {
-    "mainland_china": (WeatherProviderName.QWEATHER, WeatherProviderName.OPEN_METEO),
-    "SG": (WeatherProviderName.OPEN_METEO, WeatherProviderName.NEA_SINGAPORE),
-    "JP": (WeatherProviderName.OPEN_METEO, WeatherProviderName.JMA_JAPAN),
-    "other": (WeatherProviderName.OPEN_METEO,),
-}
 
 
 class ConfigurationError(ValueError):
@@ -185,36 +179,6 @@ def headers_from_env(name: str) -> Mapping[str, str]:
             _fail(f"{name} header values must not contain control characters")
         headers[header_name] = header_value
     return MappingProxyType(headers)
-
-
-def _validate_weather_order(providers: tuple[str, ...]) -> None:
-    seen_local = False
-    for provider in providers:
-        if provider in LOCAL_WEATHER_CAPABILITY_PROVIDERS:
-            seen_local = True
-        elif seen_local:
-            _fail("WEATHER_PROVIDERS must place local capability providers after all primary providers")
-
-
-def weather_providers_for(location: ResolvedLocation, configured: tuple[str, ...] | None) -> tuple[str, ...]:
-    if configured is not None:
-        _validate_weather_order(configured)
-        if location.country_code != "SG" and WeatherProviderName.NEA_SINGAPORE in configured:
-            available = tuple(p for p in configured if p != WeatherProviderName.NEA_SINGAPORE)
-            return available or _fail("nea-sg is only available for locations identified as Singapore")
-        return configured
-    if location.is_mainland_china:
-        region = "mainland_china"
-    elif location.country_code in {"SG", "JP"}:
-        region = location.country_code
-    elif location.country_code is None and location.jma_office_code is not None:
-        region = "JP"
-    else:
-        region = "other"
-    providers = _DEFAULT_WEATHER_PROVIDERS[region]
-    if region == "JP" and location.jma_office_code is None:
-        return tuple(p for p in providers if p != WeatherProviderName.JMA_JAPAN)
-    return providers
 
 
 def _json_array(path: Path, text: str) -> list[dict[str, Any]]:
@@ -391,15 +355,11 @@ def load_feeds(path: Path) -> tuple[FeedConfig, ...]:
     return tuple(feeds)
 
 
-def _validate_llm_provider(setting_name: str, provider: str, headers_name: str, headers: Mapping[str, str]) -> None:
-    if headers and provider in UNSUPPORTED_DEFAULT_HEADER_PROVIDERS:
-        _fail(f"{headers_name} does not support {setting_name}={provider}")
-    if provider not in AnyLLM.get_supported_providers():
-        _fail(f"Unsupported {setting_name}: {provider}")
-    if not AnyLLM.get_provider_class(provider).SUPPORTS_COMPLETION:
-        _fail(f"{setting_name} does not support completion: {provider}")
-    if provider in UNSUPPORTED_JSON_OBJECT_PROVIDERS:
-        _fail(f"{setting_name} does not support required JSON Object output: {provider}")
+def _validate_llm_provider(provider: str, headers: Mapping[str, str]) -> None:
+    try:
+        validate_any_llm_provider(provider, extra_headers=headers)
+    except ValueError as exc:
+        _fail(str(exc), exc)
 
 
 def _parse_bark_settings() -> tuple[str, str, str, str | None, str | None]:
@@ -539,7 +499,7 @@ class Settings:
             else _env_int("BRIEFING_MAX_CHARACTERS", 3500, min_value=1)
         )
         llm_provider, llm_headers = _env("LLM_PROVIDER", "deepseek"), headers_from_env("LLM_EXTRA_HEADERS")
-        _validate_llm_provider("LLM_PROVIDER", llm_provider, "LLM_EXTRA_HEADERS", llm_headers)
+        _validate_llm_provider(llm_provider, llm_headers)
         llm_model = _env("LLM_MODEL") or (_env("DEEPSEEK_MODEL") if llm_provider == "deepseek" else "")
         api_key = _opt_env("DEEPSEEK_API_KEY") if llm_provider == "deepseek" else None
         llm_base_url = (
@@ -554,7 +514,7 @@ class Settings:
         if fb_headers and fb_provider is None:
             _fail("LLM_FALLBACK_EXTRA_HEADERS requires LLM_FALLBACK_PROVIDER and LLM_FALLBACK_MODEL")
         if fb_provider is not None:
-            _validate_llm_provider("LLM_FALLBACK_PROVIDER", fb_provider, "LLM_FALLBACK_EXTRA_HEADERS", fb_headers)
+            _validate_llm_provider(fb_provider, fb_headers)
         locations = load_locations(locations_path) if weather_enabled else ()
         if unknown_locs := {lid for feed in feeds for lid in feed.location_ids} - {loc.id for loc in locations}:
             _fail("RSS sources reference unknown location ids: " + ", ".join(sorted(unknown_locs)))
@@ -577,7 +537,10 @@ class Settings:
             else None
         )
         if weather_provs is not None:
-            _validate_weather_order(weather_provs)
+            try:
+                validate_weather_provider_order(weather_provs)
+            except ValueError as exc:
+                _fail(str(exc), exc)
         try:
             status_lang = normalize_language_tag(_env("SERVICE_STATUS_LANGUAGE", "en"))
         except ValueError as exc:

@@ -309,7 +309,19 @@ async def run(
                         llm=llm,
                         delivery=delivery,
                         ops_delivery=delivery,
-                        weather_context_provider=weather_context_provider(settings, client, loc),
+                        weather_context_provider=weather_context_provider(
+                            client,
+                            loc,
+                            configured_providers=settings.weather_providers,
+                            qweather_project_id=settings.qweather_project_id,
+                            qweather_credential_id=settings.qweather_credential_id,
+                            qweather_private_key=settings.qweather_private_key,
+                            qweather_jwt_lifetime_seconds=settings.qweather_jwt_lifetime_seconds,
+                            qweather_base_url=settings.qweather_base_url,
+                            nea_api_key=settings.nea_api_key,
+                            open_meteo_api_key=settings.open_meteo_api_key,
+                            aqicn_api_token=settings.aqicn_api_token,
+                        ),
                     )
                     body = await service.run(
                         kind, now, forecast_date=target_date, force_publish=force_pub, silent=silent

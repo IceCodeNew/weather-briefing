@@ -76,23 +76,23 @@ async def _collect_weather_documents(
     )
     timed: list[tuple[SourceDocument, pendulum.DateTime | None]] = []
     for snap in snapshots:
-        weather_at = require_aware_datetime(
-            snap.observed_at, context=f"Weather snapshot {snap.source_id} observation time"
-        )
-        times: dict[str, pendulum.DateTime] = {snap.source_id: weather_at}
+        w_at = require_aware_datetime(snap.observed_at, context=f"Weather snapshot {snap.source_id} observation time")
+        times: dict[str, pendulum.DateTime] = {snap.source_id: w_at}
         if (aq := snap.air_quality) is not None and aq.time_kind is AirQualityTimeKind.OBSERVATION:
             times[aq.source_id] = (
-                require_aware_datetime(aq.effective_at, context=f"Air-quality snapshot {aq.source_id} observation time")
-                if aq.effective_at is not None
-                else weather_at
-            )
-        if (allergen := snap.allergen) is not None:
-            times[allergen.source_id] = (
-                require_aware_datetime(
-                    allergen.observed_at, context=f"Allergen snapshot {allergen.source_id} observation time"
+                w_at
+                if aq.effective_at is None
+                else require_aware_datetime(
+                    aq.effective_at, context=f"Air-quality snapshot {aq.source_id} observation time"
                 )
-                if allergen.observed_at is not None
-                else weather_at
+            )
+        if (al := snap.allergen) is not None:
+            times[al.source_id] = (
+                w_at
+                if al.observed_at is None
+                else require_aware_datetime(
+                    al.observed_at, context=f"Allergen snapshot {al.source_id} observation time"
+                )
             )
         timed.extend((doc, times.get(doc.id)) for doc in snapshot_to_documents(snap))
     if forecast_date is not None:

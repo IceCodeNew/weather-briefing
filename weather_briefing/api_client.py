@@ -12,11 +12,23 @@ import httpx
 if TYPE_CHECKING:
     from collections.abc import Generator
 
+    from .models import RenderedTextDiagnostics
+
 _LOGGER = logging.getLogger("weather_briefing.api_client")
 _API_CALL_EXT = "weather_briefing.api_call"
 _HANDLED_EXT = "weather_briefing.response_error_handled"
 _SAFE_LABEL = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 _CURRENT_API_CALL: ContextVar[tuple[str, str] | None] = ContextVar("current_api_call", default=None)
+
+
+def sensitive_logging_enabled(diagnostics: RenderedTextDiagnostics | None, logger: logging.Logger, label: str) -> bool:
+    if diagnostics is None or not logger.isEnabledFor(logging.DEBUG):
+        return False
+    try:
+        return diagnostics.rendered_text_logging_enabled()
+    except Exception:
+        logger.warning("%s diagnostic state check failed", label, exc_info=True)
+        return False
 
 
 def api_call_extensions(provider: str, operation: str, *, response_error_handled: bool = False) -> dict[str, object]:
