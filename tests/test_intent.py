@@ -479,7 +479,7 @@ async def test_intent_bark_encrypted_delivery_with_numbered_sources_and_no_urls(
         tmp_path / "locations.json",
         [{"id": "paris", "name": "Paris", "latitude": 48.8566, "longitude": 2.3522, "language": "en"}],
     )
-    enc_key = "0123456789abcdef0123456789abcdef"
+    enc_key = "Bark integration test key phrase"
     _base_env(
         monkeypatch,
         tmp_path,

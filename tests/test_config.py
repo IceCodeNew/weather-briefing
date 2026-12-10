@@ -146,7 +146,7 @@ def test_settings_from_env_rejects_invalid_boundaries(monkeypatch: pytest.Monkey
         ({"PUBLISHER": "telegram", "TELEGRAM_BOT_TOKEN": "t"}, "TELEGRAM_CHAT_ID"),
         ({"PUBLISHER": "bark"}, "BARK_DEVICE_KEY"),
         (
-            {"PUBLISHER": "bark", "BARK_DEVICE_KEY": "k", "BARK_ENCRYPTION_KEY": "0123456789abcdef"},
+            {"PUBLISHER": "bark", "BARK_DEVICE_KEY": "k", "BARK_ENCRYPTION_KEY": "Bark fixture key"},
             "configured together",
         ),
         (
