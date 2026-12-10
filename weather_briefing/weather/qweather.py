@@ -9,12 +9,11 @@ from typing import TYPE_CHECKING, NoReturn
 import httpx
 import jwt
 
-from weather_briefing.api_client import api_call_extensions
 from weather_briefing.i18n import localization_table, localized_labels, match_language
 from weather_briefing.models import AirQualitySnapshot, AirQualityTimeKind, WeatherContextSnapshot
 from weather_briefing.time_utils import parse_datetime_with_default_timezone
 
-from . import WeatherContextError, _fail, _float_value, _is_str_dict, _safe_provider_error
+from . import WeatherContextError, _fail, _float_value, _http_json, _is_str_dict, _safe_provider_error
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -136,13 +135,13 @@ def _air_quality_snapshot(
         else None
     )
     conc_val, conc_unit = conc.get("value"), conc.get("unit")
+    _float_value(index["aqi"])
     return AirQualitySnapshot(
         "air-quality:qweather",
         "QWeather",
         source_url,
         effective_at,
         time_kind,
-        _float_value(index["aqi"]),
         str(index.get("aqiDisplay", index["aqi"])),
         standard,
         pm25_aqi,
@@ -172,14 +171,10 @@ class QWeatherProvider:
     async def _get_json(
         self, path: str, params: dict[str, str], headers: dict[str, str], operation: str, label: str
     ) -> dict[str, object]:
-        res = await self._client.get(
-            f"{self._base_url}{path}",
-            params=params,
-            headers=headers,
-            extensions=api_call_extensions("qweather", operation),
+        payload = await _http_json(
+            self._client, f"{self._base_url}{path}", "qweather", operation, params=params, headers=headers
         )
-        res.raise_for_status()
-        if not _is_str_dict(payload := res.json()):
+        if not _is_str_dict(payload):
             _resp_fail(f"{label} response must be an object")
         return payload
 

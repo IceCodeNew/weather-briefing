@@ -279,11 +279,6 @@ def _rendered_text_enabled(diagnostics: RenderedTextDiagnostics | None) -> bool:
         return False
 
 
-def _log_rendered_text(diagnostics: RenderedTextDiagnostics | None, stage: str, body: str) -> None:
-    if _rendered_text_enabled(diagnostics):
-        _LOGGER.debug("Sensitive rendered text diagnostic: stage=%s body=%r", stage, body)
-
-
 async def _publish_chunks(  # noqa: PLR0913
     platform: str,
     chunks: tuple[str, ...],
@@ -451,12 +446,18 @@ class DeliveryProvider:
     ) -> RenderedMessage:
         return render_briefing(self.format_mode, result, reference_articles, context)
 
+    async def _dispatch(
+        self, stage: str, message: RenderedMessage, *, single_message: bool = False, silent: bool = False
+    ) -> None:
+        if _rendered_text_enabled(self.diagnostics):
+            _LOGGER.debug("Sensitive rendered text diagnostic: stage=%s body=%r", stage, message.body)
+        await self.send(message, single_message=single_message, silent=silent)
+
     async def publish_briefing(self, message: RenderedMessage, *, silent: bool = False) -> None:
         if not self.briefing_fits(message):
             msg = "Briefing exceeds the delivery limit"
             raise DeliveryError(msg, reason="message-too-long")
-        _log_rendered_text(self.diagnostics, "briefing", message.body)
-        await self.send(message, single_message=self.briefing_max_messages == 1, silent=silent)
+        await self._dispatch("briefing", message, single_message=self.briefing_max_messages == 1, silent=silent)
 
     async def publish_verbatim(self, article: Article, *, silent: bool = False) -> None:
         message = render_pair(self.format_mode, article.title, article.content)
@@ -465,13 +466,10 @@ class DeliveryProvider:
             message.visible_length,
             len(message.body) + len(message.title or ""),
         )
-        _log_rendered_text(self.diagnostics, "verbatim", message.body)
-        await self.send(message, silent=silent)
+        await self._dispatch("verbatim", message, silent=silent)
 
     async def publish_alert(self, title: str, body: str) -> None:
-        message = render_pair(self.format_mode, title, body)
-        _log_rendered_text(self.diagnostics, "alert", message.body)
-        await self.send(message)
+        await self._dispatch("alert", render_pair(self.format_mode, title, body))
 
 
 def stdout_delivery(diagnostics: RenderedTextDiagnostics | None = None) -> DeliveryProvider:

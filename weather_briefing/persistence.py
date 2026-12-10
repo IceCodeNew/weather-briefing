@@ -134,10 +134,13 @@ def _is_str_list(value: object) -> TypeGuard[list[str]]:
     return isinstance(value, list) and all(isinstance(s, str) for s in value)
 
 
-def _decode_json_str(value: object, label: str) -> object:
+def _decode_json_dict(value: object, label: str) -> dict[str, object]:
     if not isinstance(value, str):
         _fail(f"{label} must be JSON text")
-    return json.loads(value)
+    decoded: object = json.loads(value)
+    if not _is_str_dict(decoded):
+        _fail(f"{label} must be an object with string keys")
+    return decoded
 
 
 def _article_from_row(r: sqlite3.Row) -> Article:
@@ -153,26 +156,14 @@ def _article_from_row(r: sqlite3.Row) -> Article:
     )
 
 
-def _stored_notification_payload(value: object) -> dict[str, object] | None:
-    if value is None:
-        return None
-    decoded = _decode_json_str(value, "Stored notification payload")
-    if not _is_str_dict(decoded):
-        _fail("Stored notification payload must be an object with string keys")
-    return decoded
-
-
 def _stored_warning(row: sqlite3.Row) -> WeatherWarning:
-    decoded = _decode_json_str(row["payload"], "Stored warning payload")
-    if not _is_str_dict(decoded):
-        _fail("Stored warning payload must be an object with string keys")
+    decoded = _decode_json_dict(row["payload"], "Stored warning payload")
     if not _is_str_list(source_ids := decoded.get("source_ids")):
         _fail("Stored warning payload source_ids must be a list of strings")
-    fields: dict[str, str] = {}
-    for key in ("id", "title", "status", "detail"):
-        if not isinstance(val := decoded.get(key), str):
-            _fail(f"Stored warning payload {key} must be a string")
-        fields[key] = val
+    fields = {
+        k: val if isinstance(val := decoded.get(k), str) else _fail(f"Stored warning payload {k} must be a string")
+        for k in ("id", "title", "status", "detail")
+    }
     if fields["id"] != row["id"]:
         _fail("Stored warning payload id must match its row id")
     return WeatherWarning(
@@ -188,8 +179,9 @@ def _stored_warning(row: sqlite3.Row) -> WeatherWarning:
 def _stored_surfaces(value: object) -> tuple[ServiceSurface, ...] | None:
     if value is None:
         return None
-    decoded = _decode_json_str(value, "Stored service-status surfaces")
-    if not _is_str_list(decoded):
+    if not isinstance(value, str):
+        _fail("Stored service-status surfaces must be JSON text")
+    if not _is_str_list(decoded := json.loads(value)):
         _fail("Stored service-status surfaces must be a list of strings")
     try:
         return tuple(ServiceSurface(s) for s in decoded)
@@ -207,13 +199,11 @@ def initialize_state(connection: sqlite3.Connection) -> None:
     connection.commit()
 
 
-class SQLiteStateStore:
-    def __init__(self, path: Path) -> None:
+class _SQLiteBase:
+    def __init__(self, path: Path, *, timeout: float | None = None) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(path)
+        self._conn = sqlite3.connect(path) if timeout is None else sqlite3.connect(path, timeout=timeout)
         self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA foreign_keys = ON")
-        initialize_state(self._conn)
 
     def close(self) -> None:
         self._conn.close()
@@ -228,6 +218,18 @@ class SQLiteStateStore:
         cur = self._conn.execute(sql, params)
         self._conn.commit()
         return cur
+
+    def _exec_one(self, sql: str, params: tuple[object, ...] = ()) -> sqlite3.Row:
+        row = self._conn.execute(sql, params).fetchone()
+        self._conn.commit()
+        return row
+
+
+class SQLiteStateStore(_SQLiteBase):
+    def __init__(self, path: Path) -> None:
+        super().__init__(path)
+        self._conn.execute("PRAGMA foreign_keys = ON")
+        initialize_state(self._conn)
 
     def _commit_checked(self, cursor: sqlite3.Cursor, message: str) -> None:
         if cursor.rowcount != 1:
@@ -371,7 +373,9 @@ class SQLiteStateStore:
                 str(r["kind"]),
                 str(r["body"]),
                 _parse_time(str(r["published_at"])),
-                _stored_notification_payload(r["notification_payload"]),
+                None
+                if r["notification_payload"] is None
+                else _decode_json_dict(r["notification_payload"], "Stored notification payload"),
             )
             for r in rows
         )
@@ -496,11 +500,10 @@ class SQLiteStateStore:
         self._mark_sources_alerted("source_health", "stale_alerted_at", source_ids, alerted_at)
 
     def record_failure(self) -> int:
-        row = self._conn.execute(
+        row = self._exec_one(
             "UPDATE task_health SET consecutive_failures = consecutive_failures + 1 "
             "WHERE singleton = 1 RETURNING consecutive_failures"
-        ).fetchone()
-        self._conn.commit()
+        )
         return int(row["consecutive_failures"])
 
     def task_failure_requires_alert(self) -> bool:
@@ -510,13 +513,12 @@ class SQLiteStateStore:
         self._exec("INSERT OR REPLACE INTO task_failure_alert(singleton, alerted_at) VALUES (1, ?)", (_ts(alerted_at),))
 
     def record_rss_fetch_failure(self, source_id: str) -> int:
-        row = self._conn.execute(
+        row = self._exec_one(
             "INSERT INTO rss_failure_tracker(source_id, consecutive_failures, failure_alerted_at) VALUES (?, 1, NULL) "
             "ON CONFLICT(source_id) DO UPDATE SET consecutive_failures = consecutive_failures + 1 "
             "RETURNING consecutive_failures",
             (source_id,),
-        ).fetchone()
-        self._conn.commit()
+        )
         return int(row["consecutive_failures"])
 
     def record_rss_fetch_success(self, source_id: str) -> None:
@@ -623,38 +625,22 @@ class SQLiteStateStore:
         self._commit_checked(cur, "Service-status message changed before handling was recorded")
 
 
-class SQLiteRuntimeDiagnostics:
+class SQLiteRuntimeDiagnostics(_SQLiteBase):
     def __init__(self, path: Path) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(path, timeout=_DIAGNOSTIC_BUSY_TIMEOUT)
-        self._conn.row_factory = sqlite3.Row
-        self._conn.execute(
-            "CREATE TABLE IF NOT EXISTS runtime_diagnostics (name TEXT PRIMARY KEY, expires_at TEXT NOT NULL)"
-        )
-        self._conn.commit()
-
-    def close(self) -> None:
-        self._conn.close()
-
-    def __enter__(self) -> Self:
-        return self
-
-    def __exit__(self, *_: object) -> None:
-        self.close()
+        super().__init__(path, timeout=_DIAGNOSTIC_BUSY_TIMEOUT)
+        self._exec("CREATE TABLE IF NOT EXISTS runtime_diagnostics (name TEXT PRIMARY KEY, expires_at TEXT NOT NULL)")
 
     def enable_rendered_text_logging(self, expires_at: pendulum.DateTime) -> None:
         expires_at = require_aware_datetime(expires_at, context="Rendered text diagnostic expiration")
-        self._conn.execute(
+        self._exec(
             "INSERT INTO runtime_diagnostics(name, expires_at) VALUES (?, ?) "
             "ON CONFLICT(name) DO UPDATE SET expires_at = excluded.expires_at",
             (_DIAG_KEY, _ts(expires_at)),
         )
-        self._conn.commit()
         _LOGGER.warning("Sensitive rendered text diagnostic logging enabled until %s", expires_at.to_iso8601_string())
 
     def disable_rendered_text_logging(self) -> None:
-        self._conn.execute("DELETE FROM runtime_diagnostics WHERE name = ?", (_DIAG_KEY,))
-        self._conn.commit()
+        self._exec("DELETE FROM runtime_diagnostics WHERE name = ?", (_DIAG_KEY,))
         _LOGGER.warning("Sensitive rendered text diagnostic logging disabled")
 
     def rendered_text_logging_until(self, now: pendulum.DateTime | None = None) -> pendulum.DateTime | None:
@@ -662,11 +648,9 @@ class SQLiteRuntimeDiagnostics:
         row = self._conn.execute("SELECT expires_at FROM runtime_diagnostics WHERE name = ?", (_DIAG_KEY,)).fetchone()
         if row is None:
             return None
-        expires_at = _parse_time(str(row["expires_at"]))
-        if expires_at > current:
+        if (expires_at := _parse_time(str(row["expires_at"]))) > current:
             return expires_at
-        self._conn.execute("DELETE FROM runtime_diagnostics WHERE name = ?", (_DIAG_KEY,))
-        self._conn.commit()
+        self._exec("DELETE FROM runtime_diagnostics WHERE name = ?", (_DIAG_KEY,))
         _LOGGER.warning("Sensitive rendered text diagnostic logging expired at %s", expires_at.to_iso8601_string())
         return None
 
@@ -725,49 +709,39 @@ def manage_rendered_text_diagnostics(path: Path, action: object, duration_second
         if validated_duration is not None:
             expires = pendulum.now("UTC").add(seconds=validated_duration)
             diagnostics.enable_rendered_text_logging(expires)
-            print(  # noqa: T201
-                f"Rendered text diagnostic logging enabled until {expires.to_iso8601_string()}; "
-                "rendered bodies require DEBUG logging"
-            )
+            msg = f"enabled until {expires.to_iso8601_string()}; rendered bodies require DEBUG logging"
         elif action == "disable":
             diagnostics.disable_rendered_text_logging()
-            print("Rendered text diagnostic logging disabled")  # noqa: T201
+            msg = "disabled"
         elif (expires := diagnostics.rendered_text_logging_until()) is None:
-            print("Rendered text diagnostic logging is disabled")  # noqa: T201
+            msg = "is disabled"
         else:
-            print(  # noqa: T201
-                f"Rendered text diagnostic logging is enabled until {expires.to_iso8601_string()}; "
-                "rendered bodies require DEBUG logging"
-            )
+            msg = f"is enabled until {expires.to_iso8601_string()}; rendered bodies require DEBUG logging"
+        print(f"Rendered text diagnostic logging {msg}")  # noqa: T201
 
 
-def _open_lock_file(state_database_path: Path, purpose: str) -> TextIO:
-    state_database_path.parent.mkdir(parents=True, exist_ok=True)
-    return (state_database_path.parent / f".weather-briefing.{purpose}.lock").open("a+", encoding="utf-8")
+def _acquire_lock(path: Path, purpose: str, *, nonblocking: bool = False) -> TextIO:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fh = (path.parent / f".weather-briefing.{purpose}.lock").open("a+", encoding="utf-8")
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0))
+    except BaseException:
+        fh.close()
+        raise
+    return fh
 
 
 @contextmanager
 def daemon_state_owner(state_database_path: Path) -> Generator[None]:
-    lock_file = _open_lock_file(state_database_path, "daemon")
     try:
-        try:
-            fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            msg = "Another weather-briefing daemon is already using the configured state directory"
-            raise StateDirectoryInUseError(msg) from None
+        lock_file = _acquire_lock(state_database_path, "daemon", nonblocking=True)
+    except BlockingIOError:
+        msg = "Another weather-briefing daemon is already using the configured state directory"
+        raise StateDirectoryInUseError(msg) from None
+    try:
         yield
     finally:
         lock_file.close()
-
-
-def _acquire_run_lock(state_database_path: Path) -> TextIO:
-    lock_file = _open_lock_file(state_database_path, "run")
-    try:
-        fcntl.flock(lock_file, fcntl.LOCK_EX)
-    except BaseException:
-        lock_file.close()
-        raise
-    return lock_file
 
 
 def _close_cancelled_lock_acquisition(acquisition: asyncio.Future[TextIO]) -> None:
@@ -779,7 +753,7 @@ def _close_cancelled_lock_acquisition(acquisition: asyncio.Future[TextIO]) -> No
 
 @asynccontextmanager
 async def serialized_state_run(state_database_path: Path) -> AsyncGenerator[None]:
-    acquisition = asyncio.create_task(asyncio.to_thread(_acquire_run_lock, state_database_path))
+    acquisition = asyncio.create_task(asyncio.to_thread(_acquire_lock, state_database_path, "run"))
     try:
         lock_file = await asyncio.shield(acquisition)
     except asyncio.CancelledError:

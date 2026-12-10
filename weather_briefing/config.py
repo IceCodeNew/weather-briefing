@@ -231,13 +231,14 @@ def _json_file(path: Path) -> list[dict[str, Any]]:
         _fail(f"{path} must be readable", exc)
 
 
-def _str_field(item: dict[str, Any], field: str, item_path: str, *, required: bool) -> str | None:
-    value = item.get(field)
-    if value is None and not required:
-        return None
-    if not isinstance(value, str) or not value.strip():
-        _fail(f"{item_path}.{field} must be a non-empty string")
+def _req_str(item: dict[str, Any], field: str, ip: str) -> str:
+    if not isinstance(value := item.get(field), str) or not value.strip():
+        _fail(f"{ip}.{field} must be a non-empty string")
     return value.strip()
+
+
+def _opt_str(item: dict[str, Any], field: str, ip: str) -> str | None:
+    return None if item.get(field) is None else _req_str(item, field, ip)
 
 
 def _valid_coord(value: object, lo: float, hi: float) -> bool:
@@ -251,9 +252,7 @@ def load_locations(path: Path) -> tuple[LocationSpec, ...]:  # noqa: C901, PLR09
     seen_ids: set[str] = set()
     for idx, item in enumerate(items):
         ip = f"{path}[{idx}]"
-        loc_id = _str_field(item, "id", ip, required=True)
-        assert loc_id is not None  # noqa: S101
-        name = _str_field(item, "name", ip, required=False)
+        loc_id, name = _req_str(item, "id", ip), _opt_str(item, "name", ip)
         if not loc_id.replace("-", "").replace("_", "").isalnum():
             _fail("Location id must use letters, numbers, '-' or '_'")
         if loc_id in seen_ids:
@@ -371,20 +370,17 @@ def load_feeds(path: Path) -> tuple[FeedConfig, ...]:
     feeds: list[FeedConfig] = []
     for idx, item in enumerate(_json_file(path)):
         ip = f"{path}[{idx}]"
-        sid = _str_field(item, "id", ip, required=True)
-        name = _str_field(item, "name", ip, required=True)
-        url = _str_field(item, "url", ip, required=True)
-        assert sid is not None and name is not None and url is not None  # noqa: PT018, S101
+        sid, name, url = _req_str(item, "id", ip), _req_str(item, "name", ip), _req_str(item, "url", ip)
         feeds.append(
             FeedConfig(
-                id=sid,
-                name=name,
-                url=url,
-                verbatim_title_patterns=_str_array(item, sid, "verbatim_title_patterns"),
-                forecast_title_patterns=_str_array(item, sid, "forecast_title_patterns"),
-                content_remove_selectors=_str_array(item, sid, "content_remove_selectors", compile_selector),
-                content_remove_patterns=_str_array(item, sid, "content_remove_patterns", re.compile),
-                location_ids=_str_array(item, sid, "location_ids"),
+                sid,
+                name,
+                url,
+                _str_array(item, sid, "verbatim_title_patterns"),
+                _str_array(item, sid, "forecast_title_patterns"),
+                _str_array(item, sid, "content_remove_selectors", compile_selector),
+                _str_array(item, sid, "content_remove_patterns", re.compile),
+                _str_array(item, sid, "location_ids"),
             )
         )
     return tuple(feeds)

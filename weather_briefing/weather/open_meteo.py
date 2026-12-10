@@ -6,7 +6,6 @@ from typing import TYPE_CHECKING, NoReturn
 
 import httpx
 
-from weather_briefing.api_client import api_call_extensions
 from weather_briefing.models import (
     AirQualitySnapshot,
     AirQualityTimeKind,
@@ -21,6 +20,7 @@ from . import (
     WeatherContextError,
     _fail,
     _float_value,
+    _http_json,
     _is_str_dict,
     _safe_provider_error,
     allergen_guidance,
@@ -152,7 +152,6 @@ def _parse_air_quality(
                 str(current["time"]), str(payload["timezone"]), context="Open-Meteo air-quality update time"
             ),
             time_kind,
-            aqi,
             str(aqi),
             "U.S. AQI",
             round(_float_value(current["us_aqi_pm2_5"])),
@@ -226,13 +225,9 @@ class OpenMeteoProvider:
             **({"apikey": self._api_key} if self._api_key else {}),
         }
         try:
-            res = await self._client.get(
-                f"{self._weather_base_url}/v1/forecast",
-                params=params,
-                extensions=api_call_extensions("open-meteo", "weather-forecast"),
+            payload = await _http_json(
+                self._client, f"{self._weather_base_url}/v1/forecast", "open-meteo", "weather-forecast", params=params
             )
-            res.raise_for_status()
-            payload = res.json()
             if not _is_str_dict(daily := payload["daily"]):
                 _resp_fail("daily forecast must be an object")
             times = _series(daily, "time")
@@ -276,13 +271,10 @@ class OpenMeteoProvider:
             **({"apikey": self._api_key} if self._api_key else {}),
         }
         try:
-            res = await self._client.get(
-                f"{self._air_quality_base_url}/v1/air-quality",
-                params=params,
-                extensions=api_call_extensions("open-meteo", "air-quality"),
+            payload = await _http_json(
+                self._client, f"{self._air_quality_base_url}/v1/air-quality", "open-meteo", "air-quality", params=params
             )
-            res.raise_for_status()
-            if not _is_str_dict(payload := res.json()):
+            if not _is_str_dict(payload):
                 _resp_fail("air-quality response must be an object")
             if forecast_date is None:
                 if not _is_str_dict(aq_vals := payload["current"]):

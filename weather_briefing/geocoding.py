@@ -118,6 +118,27 @@ def _resolved(  # noqa: PLR0913
     )
 
 
+def _select_candidate(  # noqa: PLR0913
+    provider: str,
+    location_id: str,
+    results: object,
+    name: str,
+    *,
+    attempt: int = 1,
+    describe: Callable[[dict[str, Any]], str],
+) -> dict[str, Any] | None:
+    if not isinstance(results, list):
+        _log_selection(provider, location_id, attempt, 0, "invalid-response")
+        return None
+    match = next(
+        (item for item in results if isinstance(item, dict) and location_name_matches(name, describe(item))), None
+    )
+    _log_selection(
+        provider, location_id, attempt, len(results), "matched" if match else ("no-match" if results else "no-results")
+    )
+    return match
+
+
 class OpenMeteoGeocodingProvider:
     def __init__(
         self, client: httpx.AsyncClient, *, base_url: str = OPEN_METEO_GEOCODING_BASE_URL, api_key: str | None = None
@@ -140,27 +161,15 @@ class OpenMeteoGeocodingProvider:
             res.raise_for_status()
             payload = res.json()
             results = payload.get("results", []) if isinstance(payload, dict) else None
-            if not isinstance(results, list) or not results:
-                outcome = "no-results" if isinstance(results, list) else "invalid-response"
-                _log_selection("open-meteo", location.id, 1, 0, outcome)
-                _fail(f"Open-Meteo geocoding returned {outcome.replace('-', ' ')} for location: {location.id}")
-            result = next(
-                (
-                    item
-                    for item in results
-                    if isinstance(item, dict)
-                    and location_name_matches(
-                        name,
-                        " ".join(
-                            str(v)
-                            for f in ("name", "admin1", "admin2", "admin3", "admin4", "country")
-                            if (v := item.get(f))
-                        ),
-                    )
+            result = _select_candidate(
+                "open-meteo",
+                location.id,
+                results,
+                name,
+                describe=lambda item: " ".join(
+                    str(v) for f in ("name", "admin1", "admin2", "admin3", "admin4", "country") if (v := item.get(f))
                 ),
-                None,
             )
-            _log_selection("open-meteo", location.id, 1, len(results), "matched" if result else "no-match")
             if result is None:
                 _fail(f"Open-Meteo geocoding returned no matching result for location: {location.id}")
             return _resolved(
@@ -218,25 +227,16 @@ class NominatimGeocodingProvider:
                         f"Nominatim geocoding request failed for location: {location.id} ({type(exc).__name__})",
                         cause_type=type(exc),
                     )
-                if not isinstance(results, list):
-                    _log_selection("nominatim", location.id, attempt, 0, "invalid-response")
-                    continue
-                result = next(
-                    (
-                        i
-                        for i in results
-                        if isinstance(i, dict) and location_name_matches(name, str(i.get("display_name", "")))
-                    ),
-                    None,
-                )
-                _log_selection(
-                    "nominatim",
-                    location.id,
-                    attempt,
-                    len(results),
-                    "matched" if result else ("no-match" if results else "no-results"),
-                )
-                if result is not None:
+                if (
+                    result := _select_candidate(
+                        "nominatim",
+                        location.id,
+                        results,
+                        name,
+                        attempt=attempt,
+                        describe=lambda i: str(i.get("display_name", "")),
+                    )
+                ) is not None:
                     break
             if result is None:
                 _fail(f"Nominatim geocoding returned no result for location: {location.id}")

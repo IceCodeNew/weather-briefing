@@ -19,9 +19,7 @@ from .models import (
     FeedConfig,
     ResolvedLocation,
     SourceDocument,
-    WeatherContextSnapshot,
 )
-from .notification_decision import NotificationDecisionModel, assess_weather_notification
 from .time_utils import require_aware_datetime
 from .weather import CapabilityProviderSet, WeatherContextProvider, snapshot_to_documents
 
@@ -34,7 +32,9 @@ if TYPE_CHECKING:
 
 _LOGGER = logging.getLogger("weather_briefing.service")
 _CURRENT_DOCUMENT_MAX_LAG_HOURS = 2
-SYSTEM_PROMPT = resources.files("weather_briefing.data").joinpath("system_prompt.txt").read_text("utf-8")
+_DATA = resources.files("weather_briefing.data")
+SYSTEM_PROMPT = _DATA.joinpath("system_prompt.txt").read_text("utf-8")
+WEATHER_NOTIFICATION_PROMPT = _DATA.joinpath("notification_weather.txt").read_text("utf-8")
 
 
 async def _collect_rss_articles(
@@ -64,30 +64,6 @@ async def _collect_rss_articles(
     return articles
 
 
-def _snapshot_docs_with_times(
-    snapshot: WeatherContextSnapshot,
-) -> tuple[tuple[SourceDocument, pendulum.DateTime | None], ...]:
-    weather_at = require_aware_datetime(
-        snapshot.observed_at, context=f"Weather snapshot {snapshot.source_id} observation time"
-    )
-    times: dict[str, pendulum.DateTime] = {snapshot.source_id: weather_at}
-    if (aq := snapshot.air_quality) is not None and aq.time_kind is AirQualityTimeKind.OBSERVATION:
-        times[aq.source_id] = (
-            require_aware_datetime(aq.effective_at, context=f"Air-quality snapshot {aq.source_id} observation time")
-            if aq.effective_at is not None
-            else weather_at
-        )
-    if (allergen := snapshot.allergen) is not None:
-        times[allergen.source_id] = (
-            require_aware_datetime(
-                allergen.observed_at, context=f"Allergen snapshot {allergen.source_id} observation time"
-            )
-            if allergen.observed_at is not None
-            else weather_at
-        )
-    return tuple((doc, times.get(doc.id)) for doc in snapshot_to_documents(snapshot))
-
-
 async def _collect_weather_documents(
     provider: WeatherContextProvider | CapabilityProviderSet | None,
     location: ResolvedLocation,
@@ -100,7 +76,27 @@ async def _collect_weather_documents(
         if isinstance(provider, CapabilityProviderSet)
         else (await provider.fetch(location.latitude, location.longitude, forecast_date=forecast_date),)
     )
-    timed = tuple(item for snap in snapshots for item in _snapshot_docs_with_times(snap))
+    timed: list[tuple[SourceDocument, pendulum.DateTime | None]] = []
+    for snap in snapshots:
+        weather_at = require_aware_datetime(
+            snap.observed_at, context=f"Weather snapshot {snap.source_id} observation time"
+        )
+        times: dict[str, pendulum.DateTime] = {snap.source_id: weather_at}
+        if (aq := snap.air_quality) is not None and aq.time_kind is AirQualityTimeKind.OBSERVATION:
+            times[aq.source_id] = (
+                require_aware_datetime(aq.effective_at, context=f"Air-quality snapshot {aq.source_id} observation time")
+                if aq.effective_at is not None
+                else weather_at
+            )
+        if (allergen := snap.allergen) is not None:
+            times[allergen.source_id] = (
+                require_aware_datetime(
+                    allergen.observed_at, context=f"Allergen snapshot {allergen.source_id} observation time"
+                )
+                if allergen.observed_at is not None
+                else weather_at
+            )
+        timed.extend((doc, times.get(doc.id)) for doc in snapshot_to_documents(snap))
     if forecast_date is not None:
         return tuple(doc for doc, _ in timed)
     latest = max(t for _, t in timed if t is not None)
@@ -120,16 +116,15 @@ async def _collect_weather_documents(
     return tuple(retained)
 
 
-def _article_dict(a: Article) -> dict[str, object]:
-    return {
+def _article_dict(a: Article, *, include_body: bool = True) -> dict[str, object]:
+    base: dict[str, object] = {
         "source_id": a.id,
         "publisher": a.source_name,
         "title": a.title,
-        "url": a.url,
         "published_at": a.published_at.isoformat(),
-        "content": a.content,
         "verbatim": a.is_verbatim,
     }
+    return {**base, "url": a.url, "content": a.content} if include_body else base
 
 
 class BriefingService:
@@ -141,15 +136,12 @@ class BriefingService:
         state: SQLiteStateStore,
         rss_source: RSSSource,
         llm: LLMProvider,
-        notification_decisions: NotificationDecisionModel | None = None,
         delivery: DeliveryProvider,
         ops_delivery: DeliveryProvider,
         weather_context_provider: WeatherContextProvider | CapabilityProviderSet | None = None,
     ) -> None:
         self._settings, self._location, self._state, self._rss_source = settings, location, state, rss_source
-        self._llm = llm
-        self._notification_decisions = notification_decisions or llm
-        self._delivery, self._ops_delivery = delivery, ops_delivery
+        self._llm, self._delivery, self._ops_delivery = llm, delivery, ops_delivery
         self._weather_context_provider = weather_context_provider
 
     async def run(
@@ -352,39 +344,64 @@ class BriefingService:
             should_notify = True
         else:
             prev = next((b for b in reversed(recent_briefings) if b.kind == "briefing"), None)
-            should_notify = await assess_weather_notification(
-                self._notification_decisions, payload, result, prev.notification_payload if prev is not None else None
+            prev_briefing = (
+                prev.notification_payload
+                if prev is not None and prev.notification_payload is not None
+                else (
+                    {
+                        "mode": prev.kind,
+                        "published_at": prev.published_at.in_timezone(self._settings.timezone).isoformat(),
+                        "body": prev.body,
+                    }
+                    if prev is not None
+                    else None
+                )
             )
-        if kind == "briefing" and not should_notify and not force_publish:
+            should_notify = await self._llm.decide_notification(
+                WEATHER_NOTIFICATION_PROMPT,
+                {
+                    "mode": kind,
+                    "now": now.isoformat(),
+                    "forecast_date": str(forecast_date or today.date()),
+                    "location_scope": payload["location_scope"],
+                    "new_articles": [_article_dict(a, include_body=False) for a in new_articles],
+                    "deferred_articles": [_article_dict(a, include_body=False) for a in deferred],
+                    "previous_briefing": prev_briefing,
+                    "previous_active_warnings": [
+                        {
+                            "id": w.id,
+                            "title": w.title,
+                            "status": w.status,
+                            "last_confirmed_at": w.last_confirmed_at.isoformat(),
+                        }
+                        for w in active_warnings
+                    ],
+                    "candidate_message": result.raw_payload,
+                },
+            )
+        skip = kind == "briefing" and not should_notify and not force_publish
+        if skip:
             _LOGGER.info("Briefing skipped: notification policy returned should_notify=False")
-            self._state.commit_result(
-                kind=kind,
-                body=None,
-                articles=unpublished,
-                context_documents=context,
-                active_warnings=result.active_warnings,
-                resolved_warning_ids=result.resolved_warning_ids,
-                recorded_at=now,
-                verbatim_silent=False,
-            )
-            return None
-
-        message = self._delivery.render_briefing(result, source_articles, ref_context)
-        publish_silently = silent and kind == "briefing" and not should_notify
-        await self._delivery.publish_briefing(message, silent=publish_silently)
+            body, publish_silently = None, False
+        else:
+            message = self._delivery.render_briefing(result, source_articles, ref_context)
+            publish_silently = silent and kind == "briefing" and not should_notify
+            await self._delivery.publish_briefing(message, silent=publish_silently)
+            body = message.body
         self._state.commit_result(
             kind=kind,
-            body=message.body,
+            body=body,
             articles=unpublished,
             context_documents=context,
             active_warnings=result.active_warnings,
             resolved_warning_ids=result.resolved_warning_ids,
             recorded_at=now,
             verbatim_silent=publish_silently,
-            notification_payload=result.raw_payload,
+            notification_payload=None if skip else result.raw_payload,
         )
-        await self._deliver_pending_verbatim()
-        return message.body
+        if not skip:
+            await self._deliver_pending_verbatim()
+        return body
 
     async def _summarize_validated(
         self,

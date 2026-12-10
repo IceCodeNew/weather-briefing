@@ -23,30 +23,6 @@ _LOGGER = logging.getLogger("weather_briefing.llm")
 _ModelT = TypeVar("_ModelT", bound=BaseModel)
 _ResultT = TypeVar("_ResultT")
 
-UNSUPPORTED_JSON_OBJECT_PROVIDERS = frozenset(
-    {
-        "anthropic",
-        "azure",
-        "azureanthropic",
-        "bedrock",
-        "cerebras",
-        "cohere",
-        "gemini",
-        "groq",
-        "huggingface",
-        "liner",
-        "lmstudio",
-        "mistral",
-        "ollama",
-        "sagemaker",
-        "sarvam",
-        "together",
-        "vertexai",
-        "vertexaianthropic",
-        "watsonx",
-        "xai",
-    }
-)
 UNSUPPORTED_DEFAULT_HEADER_PROVIDERS = frozenset(
     {
         "azure",
@@ -64,6 +40,9 @@ UNSUPPORTED_DEFAULT_HEADER_PROVIDERS = frozenset(
         "watsonx",
         "xai",
     }
+)
+UNSUPPORTED_JSON_OBJECT_PROVIDERS = UNSUPPORTED_DEFAULT_HEADER_PROVIDERS | frozenset(
+    {"anthropic", "azureanthropic", "cerebras", "groq", "together", "vertexaianthropic"}
 )
 _TRANSLATION_LANGUAGES = {"en": "English", "ja": "Japanese", "zh-CN": "Simplified Chinese"}
 

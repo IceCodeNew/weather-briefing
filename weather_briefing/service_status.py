@@ -5,6 +5,7 @@ import hashlib
 import logging
 import re
 from email.utils import parsedate_to_datetime
+from importlib import resources
 from typing import TYPE_CHECKING, NoReturn
 
 import feedparser
@@ -15,7 +16,6 @@ from bs4 import BeautifulSoup, Tag
 from .api_client import api_call_extensions
 from .llm import LLMError
 from .models import ServiceStatusMessage, ServiceStatusProviderName, ServiceStatusSnapshot, ServiceSurface
-from .notification_decision import assess_service_status_notification
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -25,6 +25,9 @@ if TYPE_CHECKING:
     from .persistence import SQLiteStateStore
 
 _LOGGER = logging.getLogger("weather_briefing.service_status")
+SERVICE_STATUS_NOTIFICATION_PROMPT = (
+    resources.files("weather_briefing.data").joinpath("notification_service_status.txt").read_text("utf-8")
+)
 _STATUS_PREFIX = re.compile(r"^status\s*:\s*", re.IGNORECASE)
 _LETTER = re.compile(r"[^\W\d_]", re.UNICODE)
 _ASCII_LETTER = re.compile(r"[A-Za-z]")
@@ -152,22 +155,17 @@ def _parse_summary(summary: str, provider_name: str) -> tuple[str, str, tuple[st
 
 
 class StatusFeedProvider:
-    def __init__(  # noqa: PLR0913
+    def __init__(
         self,
         client: httpx.AsyncClient,
         *,
         provider_id: str,
         provider_name: str,
         feed_url: str,
-        page_url: str,
         classify_component: Callable[[str], ServiceSurface],
     ) -> None:
-        self._client = client
-        self._provider_id = provider_id
-        self._provider_name = provider_name
-        self._feed_url = feed_url
-        self._page_url = page_url
-        self._classify = classify_component
+        self._client, self._provider_id, self._provider_name = client, provider_id, provider_name
+        self._feed_url, self._classify = feed_url, classify_component
 
     async def fetch(self) -> ServiceStatusSnapshot:
         try:
@@ -182,13 +180,7 @@ class StatusFeedProvider:
             _fail(f"{self._provider_name} status feed is invalid")
         if not (messages := tuple(self._parse_entry(e) for e in parsed.entries)):
             _fail(f"{self._provider_name} status feed has no incident messages")
-        return ServiceStatusSnapshot(
-            f"service-status:{self._provider_id}",
-            f"{self._provider_name} Status",
-            self._page_url,
-            max(m.published_at for m in messages),
-            messages,
-        )
+        return ServiceStatusSnapshot(f"service-status:{self._provider_id}", f"{self._provider_name} Status", messages)
 
     def _parse_entry(self, entry: feedparser.FeedParserDict) -> ServiceStatusMessage:
         def req(field: str) -> str:
@@ -208,29 +200,21 @@ class StatusFeedProvider:
         return ServiceStatusMessage(incident_id, rev, title, status, body, url, published_at, surfaces)
 
 
-_PROVIDER_SPECS: dict[str, tuple[str, str, str, Callable[[str], ServiceSurface]]] = {
+_PROVIDER_SPECS: dict[str, tuple[str, str, Callable[[str], ServiceSurface]]] = {
     ServiceStatusProviderName.DEEPSEEK: (
         "DeepSeek",
         "https://status.deepseek.com/history.rss",
-        "https://status.deepseek.com",
         lambda n: ServiceSurface.API if "api" in n.casefold() else ServiceSurface.WEB,
     ),
     ServiceStatusProviderName.OPENAI: (
         "OpenAI",
         "https://status.openai.com/history.rss",
-        "https://status.openai.com",
         _set_surface(_OPENAI_API, _OPENAI_WEB),
     ),
-    ServiceStatusProviderName.ANTHROPIC: (
-        "Anthropic",
-        "https://status.claude.com/history.rss",
-        "https://status.claude.com",
-        _keyword_surface,
-    ),
+    ServiceStatusProviderName.ANTHROPIC: ("Anthropic", "https://status.claude.com/history.rss", _keyword_surface),
     ServiceStatusProviderName.KIMI: (
         "Kimi",
         "https://status.moonshot.cn/history.rss",
-        "https://status.moonshot.cn",
         _set_surface(_KIMI_API, _KIMI_WEB),
     ),
 }
@@ -242,15 +226,10 @@ def service_status_providers(names: tuple[str, ...], client: httpx.AsyncClient) 
         if (spec := _PROVIDER_SPECS.get(name)) is None:
             msg = f"Unsupported service-status provider: {name}"
             raise ValueError(msg)
-        pname, feed_url, page_url, classifier = spec
+        pname, feed_url, classifier = spec
         providers.append(
             StatusFeedProvider(
-                client,
-                provider_id=name,
-                provider_name=pname,
-                feed_url=feed_url,
-                page_url=page_url,
-                classify_component=classifier,
+                client, provider_id=name, provider_name=pname, feed_url=feed_url, classify_component=classifier
             )
         )
     return tuple(providers)
@@ -314,7 +293,7 @@ class ServiceStatusMonitor:
                     )
         return published
 
-    async def _process_message(
+    async def _process_message(  # noqa: C901
         self, snapshot: ServiceStatusSnapshot, message: ServiceStatusMessage, now: pendulum.DateTime
     ) -> bool:
         prev = self._state.service_status_message_state(snapshot.source_id, message.incident_id)
@@ -327,7 +306,30 @@ class ServiceStatusMonitor:
         if prev is not None and prev.decided_revision_id == message.revision_id and prev.should_notify is not None:
             should_notify = prev.should_notify
         else:
-            should_notify = await assess_service_status_notification(self._llm, snapshot, message, prev)
+            prev_msg: dict[str, object] | None = None
+            if (
+                prev is not None
+                and prev.handled_title is not None
+                and prev.handled_status is not None
+                and prev.handled_body is not None
+            ):
+                prev_msg = {"title": prev.handled_title, "status": prev.handled_status, "body": prev.handled_body}
+                if prev.handled_surfaces is not None:
+                    prev_msg["surfaces"] = [s.value for s in prev.handled_surfaces]
+            should_notify = await self._llm.decide_notification(
+                SERVICE_STATUS_NOTIFICATION_PROMPT,
+                {
+                    "source": snapshot.source_name,
+                    "previous": prev_msg,
+                    "current": {
+                        "title": message.title,
+                        "status": message.status,
+                        "body": message.body,
+                        "surfaces": [s.value for s in message.surfaces],
+                        "published_at": message.published_at.to_iso8601_string(),
+                    },
+                },
+            )
             self._state.mark_service_status_message_decided(
                 snapshot.source_id, message.incident_id, message.revision_id, should_notify=should_notify
             )

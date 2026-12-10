@@ -151,8 +151,6 @@ class ServiceStatusMessage:
 class ServiceStatusSnapshot:
     source_id: str
     source_name: str
-    source_url: str
-    observed_at: pendulum.DateTime
     messages: tuple[ServiceStatusMessage, ...]
 
 
@@ -168,7 +166,6 @@ class AirQualitySnapshot:
     source_url: str
     effective_at: pendulum.DateTime | None
     time_kind: AirQualityTimeKind
-    aqi: float
     aqi_display: str
     aqi_standard: str
     pm25_aqi: float | None

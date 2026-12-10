@@ -47,29 +47,24 @@ _LOGGER = logging.getLogger("weather_briefing")
 _DIAGNOSTIC_DURATION_RE = re.compile(r"^(?P<value>[1-9][0-9]*)(?P<unit>[smh])$")
 
 
+def _git(repo_root: Path, *args: str) -> str:
+    return subprocess.run(  # noqa: S603
+        ("git", "-C", str(repo_root), *args),  # noqa: S607
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+
+
 def _display_version() -> str:
     if not __version__.endswith("-dev"):
         return __version__
     repo_root = Path(__file__).resolve().parents[1]
     try:
-        meta = subprocess.run(  # noqa: S603
-            ("git", "-C", str(repo_root), "rev-parse", "--show-toplevel", "--short=7", "HEAD"),  # noqa: S607
-            check=True,
-            capture_output=True,
-            text=True,
-        ).stdout.splitlines()
+        meta = _git(repo_root, "rev-parse", "--show-toplevel", "--short=7", "HEAD").splitlines()
         if len(meta) != 2 or Path(meta[0]).resolve() != repo_root:  # noqa: PLR2004
             return __version__
-        dirty = (
-            "-dirty"
-            if subprocess.run(  # noqa: S603
-                ("git", "-C", str(repo_root), "status", "--porcelain"),  # noqa: S607
-                check=True,
-                capture_output=True,
-                text=True,
-            ).stdout
-            else ""
-        )
+        dirty = "-dirty" if _git(repo_root, "status", "--porcelain") else ""
     except (OSError, subprocess.CalledProcessError):
         return __version__
     return f"{__version__.removesuffix('-dev')}{dirty}-g{meta[1]}"
@@ -195,26 +190,16 @@ def hour_in_cron(hour: int, cron_hour: str) -> bool:
     return CronTrigger(hour=cron_hour, timezone=UTC).get_next_fire_time(None, dt) == dt
 
 
-def _in_schedule(kind: str, now: pendulum.DateTime, settings: Settings) -> bool:
-    return now.hour == settings.greeting_hour if kind == "forecast" else hour_in_cron(now.hour, settings.hourly_cron)
-
-
 def _briefing_delivery_policy(
-    kind: str,
-    now: pendulum.DateTime,
-    settings: Settings,
-    state: SQLiteStateStore,
-    *,
-    run_now: bool,
+    kind: str, now: pendulum.DateTime, settings: Settings, state: SQLiteStateStore, *, run_now: bool
 ) -> tuple[bool, bool]:
     if kind != "briefing":
         return False, False
     if run_now:
         return True, False
-    is_last = hour_in_cron(now.hour, settings.hourly_cron) and not any(
+    if hour_in_cron(now.hour, settings.hourly_cron) and not any(
         hour_in_cron(h, settings.hourly_cron) for h in range(now.hour + 1, 24)
-    )
-    if is_last:
+    ):
         local_now = now.in_timezone(settings.timezone)
         if not state.has_briefing_between("briefing", local_now.start_of("day"), local_now):
             return True, True
@@ -229,14 +214,6 @@ def _save_resolved_location_fields(settings: Settings, locations: tuple[Resolved
         _LOGGER.warning(
             "Could not save resolved location fields; continuing without updating %s: %s", settings.locations_path, exc
         )
-
-
-def _location_state_path(base_path: Path, location: ResolvedLocation, count: int) -> Path:
-    return (
-        base_path
-        if count == 1
-        else base_path.with_name(f"{base_path.stem}-{location.id}{base_path.suffix or '.sqlite3'}")
-    )
 
 
 def _parse_forecast_date(value: str) -> pendulum.Date:
@@ -274,7 +251,10 @@ async def run(
         if target_date is not None and target_date < now.in_timezone(settings.timezone).date():
             msg = "--date cannot be earlier than the current local date; use --at for historical tests"
             raise ValueError(msg)
-        if enforce_window and not _in_schedule(kind, now, settings):
+        in_window = (
+            now.hour == settings.greeting_hour if kind == "forecast" else hour_in_cron(now.hour, settings.hourly_cron)
+        )
+        if enforce_window and not in_window:
             _LOGGER.info("Skipping delayed %s run outside configured local-time window", kind)
             return
         _LOGGER.info("Starting %s run at %s", kind, now.to_iso8601_string())
@@ -307,7 +287,14 @@ async def run(
             for loc in locations:
                 _LOGGER.info("Processing location %s", loc.id)
                 _LOGGER.debug("Location %s display name: %s", loc.id, loc.name)
-                with SQLiteStateStore(_location_state_path(settings.state_path, loc, len(locations))) as state:
+                state_path = (
+                    settings.state_path
+                    if len(locations) == 1
+                    else settings.state_path.with_name(
+                        f"{settings.state_path.stem}-{loc.id}{settings.state_path.suffix or '.sqlite3'}"
+                    )
+                )
+                with SQLiteStateStore(state_path) as state:
                     force_pub, silent = _briefing_delivery_policy(kind, now, settings, state, run_now=run_now)
                     service = BriefingService(
                         settings=settings,
