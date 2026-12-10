@@ -260,11 +260,6 @@ class OpenMeteoProvider:
             output_language="en",
         )
 
-    async def fetch_for_date(
-        self, latitude: float, longitude: float, forecast_date: pendulum.Date
-    ) -> WeatherContextSnapshot:
-        return await self.fetch(latitude, longitude, forecast_date=forecast_date)
-
     async def _fetch_air_quality(
         self, latitude: float, longitude: float, forecast_date: pendulum.Date | None
     ) -> tuple[AirQualitySnapshot | None, AllergenSnapshot | None]:

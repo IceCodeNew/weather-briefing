@@ -18,7 +18,7 @@ from dotenv import load_dotenv
 from . import __version__
 from .api_client import LoggedAsyncClient
 from .config import ConfigurationError, Settings, backfill_location_fields, state_path_from_env
-from .delivery import BarkPublisher, DeliveryProvider, StdoutPublisher, TelegramPublisher
+from .delivery import DeliveryProvider, bark_delivery, stdout_delivery, telegram_delivery
 from .geocoding import create_location_resolver
 from .llm import FallbackLLMProvider, LazyServiceStatusLLM, LLMProvider, create_any_llm_provider
 from .models import PublisherName, RenderedTextDiagnostics
@@ -136,35 +136,24 @@ def _build_delivery(
 ) -> DeliveryProvider:
     selected = publisher or settings.publisher
     if selected == PublisherName.STDOUT:
-        return DeliveryProvider("plain", StdoutPublisher(), diagnostics=diagnostics)
+        return stdout_delivery(diagnostics)
     if selected == PublisherName.TELEGRAM:
         if not settings.telegram_bot_token or not settings.telegram_chat_id:
             msg = "Telegram publisher requires TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID"
             raise ValueError(msg)
-        return DeliveryProvider(
-            "telegram",
-            TelegramPublisher(client, settings.telegram_bot_token, settings.telegram_chat_id, diagnostics),
-            single_message_limit=TelegramPublisher.MAX_MESSAGE_LENGTH,
-            diagnostics=diagnostics,
-        )
+        return telegram_delivery(client, settings.telegram_bot_token, settings.telegram_chat_id, diagnostics)
     if selected == PublisherName.BARK:
         if not settings.bark_device_key:
             msg = "Bark publisher requires BARK_DEVICE_KEY"
             raise ValueError(msg)
-        return DeliveryProvider(
-            "bark",
-            BarkPublisher(
-                client,
-                settings.bark_device_key,
-                settings.bark_encryption_key,
-                settings.bark_encryption_iv,
-                diagnostics,
-                base_url=settings.bark_base_url,
-                group=settings.bark_group,
-            ),
-            single_message_limit=BarkPublisher.MAX_MESSAGE_LENGTH,
-            briefing_max_messages=2,
-            diagnostics=diagnostics,
+        return bark_delivery(
+            client,
+            settings.bark_device_key,
+            settings.bark_encryption_key,
+            settings.bark_encryption_iv,
+            diagnostics,
+            base_url=settings.bark_base_url,
+            group=settings.bark_group,
         )
     msg = f"Unsupported publisher: {selected}"
     raise ValueError(msg)
@@ -301,12 +290,11 @@ async def run(
                 client, settings.geocoding_cache_path, api_key=settings.geocoding_api_key
             )
             _LOGGER.info("Resolving %d location(s)", len(settings.locations))
-            resolutions = [await resolver.resolve_with_metadata(loc) for loc in settings.locations]
-            locations = tuple(r.location for r in resolutions)
+            resolutions = [await resolver.resolve(loc) for loc in settings.locations]
+            locations = tuple(loc for loc, _ in resolutions)
             await asyncio.to_thread(_save_resolved_location_fields, settings, locations)
-            for res in resolutions:
-                loc = res.location
-                if loc.precision_reduced and not res.from_cache:
+            for loc, from_cache in resolutions:
+                if loc.precision_reduced and not from_cache:
                     matched = loc.matched_name or "no matched name provided"
                     await delivery.publish_alert(
                         "Location match requires confirmation",

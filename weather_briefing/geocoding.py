@@ -13,7 +13,7 @@ import httpx
 
 from . import __version__
 from .api_client import api_call_extensions
-from .models import LocationResolution, LocationSpec, ResolvedLocation
+from .models import LocationSpec, ResolvedLocation
 
 NOMINATIM_BASE_URL = "https://nominatim.openstreetmap.org"
 NOMINATIM_USER_AGENT = f"weather-briefing/{__version__} (+https://github.com/IceCodeNew/weather-briefing)"
@@ -314,14 +314,11 @@ class CachedLocationResolver:
             reduce_precision,
         )
 
-    async def resolve(self, location: LocationSpec) -> ResolvedLocation:
-        return (await self.resolve_with_metadata(location)).location
-
-    async def resolve_with_metadata(self, location: LocationSpec) -> LocationResolution:
+    async def resolve(self, location: LocationSpec) -> tuple[ResolvedLocation, bool]:
         name = (location.name or "").strip() or None
         if location.latitude is not None and location.longitude is not None:
             if name is not None:
-                return LocationResolution(
+                return (
                     ResolvedLocation(
                         location.id,
                         name,
@@ -334,7 +331,7 @@ class CachedLocationResolver:
                         summary_language=location.summary_language,
                         jma_office_code=location.jma_office_code,
                     ),
-                    from_cache=False,
+                    False,
                 )
             if (reverse := self._reverse_provider) is None:
                 _fail(f"No reverse geocoder configured for location: {location.id}")
@@ -380,7 +377,7 @@ class CachedLocationResolver:
 
     async def _resolve_cached(
         self, location: LocationSpec, cache_key: str, label: str, fetch: Callable[[], Awaitable[ResolvedLocation]]
-    ) -> LocationResolution:
+    ) -> tuple[ResolvedLocation, bool]:
         cache = self._read_cache()
         if (cached := cache.get(cache_key)) is not None:
             if not isinstance(cached, dict):
@@ -396,7 +393,7 @@ class CachedLocationResolver:
                     f"Invalid cached {label} record for location: {location.id} ({type(exc).__name__})",
                     cause_type=type(exc),
                 )
-            return LocationResolution(restored, from_cache=True)
+            return restored, True
         resolved = replace(
             await fetch(), summary_language=location.summary_language, jma_office_code=location.jma_office_code
         )
@@ -408,7 +405,7 @@ class CachedLocationResolver:
         tmp = self._cache_path.with_suffix(f"{self._cache_path.suffix}.tmp")
         tmp.write_text(json.dumps(cache, ensure_ascii=False), encoding="utf-8")
         tmp.replace(self._cache_path)
-        return LocationResolution(resolved, from_cache=False)
+        return resolved, False
 
     def _read_cache(self) -> dict[str, Any]:
         if not self._cache_path.exists():

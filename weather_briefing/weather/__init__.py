@@ -102,7 +102,9 @@ class AirQualityError(RuntimeError):
 
 
 class WeatherContextProvider(Protocol):
-    async def fetch(self, latitude: float, longitude: float) -> WeatherContextSnapshot: ...
+    async def fetch(
+        self, latitude: float, longitude: float, *, forecast_date: pendulum.Date | None = None
+    ) -> WeatherContextSnapshot: ...
 
 
 def _fail(msg: str) -> NoReturn:
@@ -233,18 +235,13 @@ class JMAJapanForecastProvider:
             raise ValueError(msg)
         self._client, self._base_url, self._office_code = client, base_url.rstrip("/"), normalized
 
-    async def fetch(self, latitude: float, longitude: float) -> WeatherContextSnapshot:  # noqa: ARG002
-        return await self._fetch(None)
-
-    async def fetch_for_date(
+    async def fetch(  # noqa: C901
         self,
         latitude: float,  # noqa: ARG002
         longitude: float,  # noqa: ARG002
-        forecast_date: pendulum.Date,
+        *,
+        forecast_date: pendulum.Date | None = None,
     ) -> WeatherContextSnapshot:
-        return await self._fetch(forecast_date)
-
-    async def _fetch(self, forecast_date: pendulum.Date | None) -> WeatherContextSnapshot:  # noqa: C901
         try:
             res = await self._client.get(
                 f"{self._base_url}/{self._office_code}.json", extensions=api_call_extensions("jma-jp", "forecast")
@@ -298,7 +295,16 @@ class NEASingaporeNowcastProvider:
     def __init__(self, client: httpx.AsyncClient, *, base_url: str = NEA_BASE_URL, api_key: str | None = None) -> None:
         self._client, self._base_url, self._api_key = client, base_url.rstrip("/"), api_key
 
-    async def fetch(self, latitude: float, longitude: float) -> WeatherContextSnapshot:  # noqa: ARG002
+    async def fetch(
+        self,
+        latitude: float,  # noqa: ARG002
+        longitude: float,  # noqa: ARG002
+        *,
+        forecast_date: pendulum.Date | None = None,
+    ) -> WeatherContextSnapshot:
+        if forecast_date is not None:
+            msg = "NEASingaporeNowcastProvider does not support target forecast dates"
+            raise UnsupportedForecastDateError(msg)
         headers = {"x-api-key": self._api_key} if self._api_key else {}
         try:
             res = await self._client.get(
@@ -422,24 +428,13 @@ def snapshot_to_documents(snapshot: WeatherContextSnapshot) -> tuple[SourceDocum
     return tuple(docs)
 
 
-async def fetch_weather_context(
-    provider: WeatherContextProvider, latitude: float, longitude: float, forecast_date: pendulum.Date | None
-) -> WeatherContextSnapshot:
-    if forecast_date is None:
-        return await provider.fetch(latitude, longitude)
-    if not callable(fetch_for_date := getattr(provider, "fetch_for_date", None)):
-        msg = f"{type(provider).__name__} does not support target forecast dates"
-        raise UnsupportedForecastDateError(msg)
-    return await fetch_for_date(latitude, longitude, forecast_date)
-
-
 async def _call_logged(
     name: str, provider: WeatherContextProvider, latitude: float, longitude: float, forecast_date: pendulum.Date | None
 ) -> WeatherContextSnapshot:
     started = time.monotonic()
     _LOGGER.info("Weather API call started provider=%s", name)
     try:
-        snapshot = await fetch_weather_context(provider, latitude, longitude, forecast_date)
+        snapshot = await provider.fetch(latitude, longitude, forecast_date=forecast_date)
     except UnsupportedForecastDateError:
         with suppress(Exception):
             _LOGGER.info(
@@ -499,11 +494,6 @@ class CapabilityProviderSet:
             _fail("Weather source did not provide air quality and AQICN fallback failed")
         return replace(snapshot, air_quality=aq)
 
-    async def fetch_for_date(
-        self, latitude: float, longitude: float, forecast_date: pendulum.Date
-    ) -> WeatherContextSnapshot:
-        return await self.fetch(latitude, longitude, forecast_date=forecast_date)
-
     async def fetch_all(
         self, latitude: float, longitude: float, *, forecast_date: pendulum.Date | None = None
     ) -> tuple[WeatherContextSnapshot, ...]:
@@ -518,46 +508,7 @@ from .open_meteo import OpenMeteoProvider  # noqa: E402
 from .qweather import QWeatherJWTAuthenticator, QWeatherProvider  # noqa: E402
 
 
-def build_weather_provider(
-    name: str,
-    settings: Settings,
-    client: httpx.AsyncClient,
-    output_language: str = "en",
-    *,
-    jma_office_code: str | None = None,
-) -> WeatherContextProvider:
-    if name == WeatherProviderName.QWEATHER:
-        if not (
-            settings.qweather_project_id
-            and settings.qweather_credential_id
-            and settings.qweather_private_key
-            and settings.qweather_base_url
-        ):
-            msg = "QWeather provider requires project, credential, private key, and API host settings"
-            raise ValueError(msg)
-        auth = QWeatherJWTAuthenticator(
-            project_id=settings.qweather_project_id,
-            credential_id=settings.qweather_credential_id,
-            private_key_base64=settings.qweather_private_key,
-            lifetime_seconds=settings.qweather_jwt_lifetime_seconds,
-        )
-        return QWeatherProvider(
-            client, authenticator=auth, base_url=settings.qweather_base_url, output_language=output_language
-        )
-    if name == WeatherProviderName.OPEN_METEO:
-        return OpenMeteoProvider(client, api_key=settings.open_meteo_api_key)
-    if name == WeatherProviderName.NEA_SINGAPORE:
-        return NEASingaporeNowcastProvider(client, api_key=settings.nea_api_key)
-    if name == WeatherProviderName.JMA_JAPAN:
-        if jma_office_code is None:
-            msg = "JMA provider requires locations.json jma_office_code"
-            raise ValueError(msg)
-        return JMAJapanForecastProvider(client, office_code=jma_office_code)
-    msg = f"Unsupported weather provider: {name}"
-    raise ValueError(msg)
-
-
-def weather_context_provider(
+def weather_context_provider(  # noqa: C901
     settings: Settings, client: httpx.AsyncClient, location: ResolvedLocation
 ) -> CapabilityProviderSet:
     from weather_briefing.config import weather_providers_for  # noqa: PLC0415
@@ -584,6 +535,41 @@ def weather_context_provider(
     ]
     if not main_names:
         main_names, supp_names = supp_names, []
+
+    def build(n: str) -> WeatherContextProvider:
+        if n == WeatherProviderName.QWEATHER:
+            if not (
+                settings.qweather_project_id
+                and settings.qweather_credential_id
+                and settings.qweather_private_key
+                and settings.qweather_base_url
+            ):
+                msg = "Explicit QWeather provider is missing JWT configuration"
+                raise ValueError(msg)
+            auth = QWeatherJWTAuthenticator(
+                project_id=settings.qweather_project_id,
+                credential_id=settings.qweather_credential_id,
+                private_key_base64=settings.qweather_private_key,
+                lifetime_seconds=settings.qweather_jwt_lifetime_seconds,
+            )
+            return QWeatherProvider(
+                client,
+                authenticator=auth,
+                base_url=settings.qweather_base_url,
+                output_language=location.summary_language,
+            )
+        if n == WeatherProviderName.OPEN_METEO:
+            return OpenMeteoProvider(client, api_key=settings.open_meteo_api_key)
+        if n == WeatherProviderName.NEA_SINGAPORE:
+            return NEASingaporeNowcastProvider(client, api_key=settings.nea_api_key)
+        if n == WeatherProviderName.JMA_JAPAN:
+            if location.jma_office_code is None:
+                msg = "JMA provider requires locations.json jma_office_code"
+                raise ValueError(msg)
+            return JMAJapanForecastProvider(client, office_code=location.jma_office_code)
+        msg = f"Unsupported weather provider: {n}"
+        raise ValueError(msg)
+
     qw_ready = all(
         (
             settings.qweather_project_id,
@@ -592,12 +578,6 @@ def weather_context_provider(
             settings.qweather_base_url,
         )
     )
-
-    def build(n: str) -> WeatherContextProvider:
-        return build_weather_provider(
-            n, settings, client, location.summary_language, jma_office_code=location.jma_office_code
-        )
-
     main_pairs: list[tuple[str, WeatherContextProvider]] = []
     for name in main_names:
         if name == WeatherProviderName.QWEATHER and not qw_ready:

@@ -95,12 +95,6 @@ class ResolvedLocation:
 
 
 @dataclass(frozen=True, slots=True)
-class LocationResolution:
-    location: ResolvedLocation
-    from_cache: bool
-
-
-@dataclass(frozen=True, slots=True)
 class Article:
     id: str
     source_id: str

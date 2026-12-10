@@ -27,7 +27,9 @@ FormatMode = Literal["plain", "bark", "telegram"]
 _SAFE_REASON = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 _BRIEFING_LABELS = localization_table("briefing")
 
+TELEGRAM_MAX_MESSAGE_LENGTH = 4096
 BARK_BASE_URL = "https://api.day.app"
+# Content must share APNs' 4 KiB payload with Bark metadata.
 BARK_MAX_MESSAGE_LENGTH = 650
 BARK_DEFAULT_LLM_MAX_OUTPUT_TOKENS = 4096
 BARK_NOTIFICATION_LEVEL = "timeSensitive"
@@ -64,12 +66,6 @@ _TG_UNAVAILABLE = frozenset(
 )
 
 
-class Publisher(Protocol):
-    async def publish(
-        self, message: RenderedMessage, *, single_message: bool = False, silent: bool = False
-    ) -> None: ...
-
-
 class DeliveryError(RuntimeError):
     def __init__(self, message: str, *, reason: str, channel_unavailable: bool = False) -> None:
         if not isinstance(reason, str) or _SAFE_REASON.fullmatch(reason) is None:
@@ -80,12 +76,6 @@ class DeliveryError(RuntimeError):
         super().__init__(message)
         self.reason = reason
         self.channel_unavailable = channel_unavailable
-
-
-class StdoutPublisher:
-    async def publish(self, message: RenderedMessage, *, single_message: bool = False, silent: bool = False) -> None:
-        del single_message, silent
-        print(message.body)  # noqa: T201
 
 
 def _fail(msg: str, cause: Exception | None = None) -> NoReturn:
@@ -221,11 +211,10 @@ def split_message(body: str, limit: int) -> tuple[str, ...]:
 class _TelegramHTMLChunker(HTMLParser):
     def __init__(self, limit: int) -> None:
         super().__init__(convert_charrefs=False)
-        self._limit = limit
+        self._limit, self._visible = limit, 0
         self._chunks: list[str] = []
         self._parts: list[str] = []
         self._open_tags: list[tuple[str, str]] = []
-        self._visible = 0
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:  # noqa: ARG002
         if self._visible == self._limit:
@@ -378,51 +367,6 @@ def telegram_error_reason(response: httpx.Response) -> tuple[str, bool]:
     return reason, reason in _TG_UNAVAILABLE
 
 
-class TelegramPublisher:
-    MAX_MESSAGE_LENGTH = 4096
-
-    def __init__(
-        self, client: httpx.AsyncClient, token: str, chat_id: str, diagnostics: RenderedTextDiagnostics | None = None
-    ) -> None:
-        self._client = client
-        self._url = f"https://api.telegram.org/bot{token}/sendMessage"
-        self._chat_id = chat_id
-        self._diagnostics = diagnostics
-
-    async def publish(self, message: RenderedMessage, *, single_message: bool = False, silent: bool = False) -> None:
-        if single_message and message.visible_length > self.MAX_MESSAGE_LENGTH:
-            msg = "Telegram single message exceeds the platform limit"
-            raise DeliveryError(msg, reason="message-too-long")
-        chunks = (message.body,) if single_message else split_message(message.body, self.MAX_MESSAGE_LENGTH)
-        _LOGGER.info(
-            "Telegram delivery prepared: visible_characters=%d payload_characters=%d chunks=%d "
-            "single_message=%s silent=%s",
-            message.visible_length,
-            len(message.body),
-            len(chunks),
-            single_message,
-            silent,
-        )
-        await _publish_chunks(
-            "Telegram",
-            chunks,
-            message.visible_length,
-            diagnostics=self._diagnostics,
-            send_chunk=lambda chunk: self._client.post(
-                self._url,
-                json={
-                    "chat_id": self._chat_id,
-                    "text": chunk,
-                    "parse_mode": "HTML",
-                    "link_preview_options": {"is_disabled": True},
-                    "disable_notification": silent,
-                },
-                extensions=api_call_extensions("telegram", "send-message", response_error_handled=True),
-            ),
-            classify_error=telegram_error_reason,
-        )
-
-
 def _ascii(value: str, label: str, lengths: set[int], length_msg: str) -> bytes:
     try:
         raw = value.encode("ascii")
@@ -459,94 +403,16 @@ def _validate_bark_response(response: httpx.Response) -> None:
         _fail("Bark response does not confirm success")
 
 
-class BarkPublisher:
-    # Content must share APNs' 4 KiB payload with Bark metadata.
-    MAX_MESSAGE_LENGTH = BARK_MAX_MESSAGE_LENGTH
-
-    def __init__(  # noqa: PLR0913
-        self,
-        client: httpx.AsyncClient,
-        device_key: str,
-        encryption_key: str | None = None,
-        encryption_iv: str | None = None,
-        diagnostics: RenderedTextDiagnostics | None = None,
-        *,
-        base_url: str = BARK_BASE_URL,
-        group: str = "weather-briefing",
-    ) -> None:
-        if not device_key:
-            _fail("Bark device key must not be empty")
-        if (encryption_key is None) != (encryption_iv is None):
-            _fail("Bark encryption key and IV must be configured together")
-        if not group:
-            _fail("Bark group must not be empty")
-        self._client = client
-        self._url = f"{base_url.rstrip('/')}/push"
-        self._device_key = device_key
-        self._group = group
-        self._cipher = (
-            AESGCM(
-                _ascii(
-                    encryption_key, "Bark encryption key", {16, 24, 32}, "must contain 16, 24, or 32 ASCII characters"
-                )
-            )
-            if encryption_key
-            and encryption_iv
-            and _ascii(encryption_iv, "Bark GCM IV", {12}, "must contain exactly 12 ASCII characters")
-            else None
-        )
-        self._diagnostics = diagnostics
-
-    async def publish(self, message: RenderedMessage, *, single_message: bool = False, silent: bool = False) -> None:
-        title, title_len = message.title, len(message.title or "")
-        body_limit = self.MAX_MESSAGE_LENGTH - title_len
-        if body_limit <= 0 or (single_message and title_len + len(message.body) > self.MAX_MESSAGE_LENGTH):
-            msg = "Bark message exceeds the platform limit"
-            raise DeliveryError(msg, reason="message-too-long")
-        chunks = (message.body,) if single_message else split_plain_message(message.body, body_limit)
-        _LOGGER.info(
-            "Bark delivery prepared: visible_characters=%d payload_characters=%d chunks=%d "
-            "single_message=%s silent=%s encrypted=%s",
-            message.visible_length,
-            sum(len(c) + title_len for c in chunks),
-            len(chunks),
-            single_message,
-            silent,
-            self._cipher is not None,
-        )
-
-        def payload(chunk: str) -> dict[str, object]:
-            params: dict[str, object] = {
-                "body": chunk,
-                "group": self._group,
-                "level": "passive" if silent else BARK_NOTIFICATION_LEVEL,
-                **({"title": title} if title else {}),
-            }
-            if self._cipher is not None:
-                ciphertext, iv = encrypt_bark_payload(self._cipher, params)
-                return {"device_key": self._device_key, "ciphertext": ciphertext, "iv": iv}
-            return {"device_key": self._device_key, **params}
-
-        await _publish_chunks(
-            "Bark",
-            chunks,
-            message.visible_length,
-            title=title,
-            diagnostics=self._diagnostics,
-            send_chunk=lambda chunk: self._client.post(
-                self._url,
-                json=payload(chunk),
-                extensions=api_call_extensions("bark", "push", response_error_handled=True),
-            ),
-            classify_error=bark_error_reason,
-            validate_response=_validate_bark_response,
-        )
+class MessageSender(Protocol):
+    async def __call__(
+        self, message: RenderedMessage, *, single_message: bool = False, silent: bool = False
+    ) -> None: ...
 
 
 @dataclass(frozen=True, slots=True)
 class DeliveryProvider:
     format_mode: FormatMode
-    publisher: Publisher
+    send: MessageSender
     single_message_limit: int | None = None
     briefing_max_messages: int = 1
     diagnostics: RenderedTextDiagnostics | None = None
@@ -590,7 +456,7 @@ class DeliveryProvider:
             msg = "Briefing exceeds the delivery limit"
             raise DeliveryError(msg, reason="message-too-long")
         _log_rendered_text(self.diagnostics, "briefing", message.body)
-        await self.publisher.publish(message, single_message=self.briefing_max_messages == 1, silent=silent)
+        await self.send(message, single_message=self.briefing_max_messages == 1, silent=silent)
 
     async def publish_verbatim(self, article: Article, *, silent: bool = False) -> None:
         message = render_pair(self.format_mode, article.title, article.content)
@@ -600,9 +466,133 @@ class DeliveryProvider:
             len(message.body) + len(message.title or ""),
         )
         _log_rendered_text(self.diagnostics, "verbatim", message.body)
-        await self.publisher.publish(message, silent=silent)
+        await self.send(message, silent=silent)
 
     async def publish_alert(self, title: str, body: str) -> None:
         message = render_pair(self.format_mode, title, body)
         _log_rendered_text(self.diagnostics, "alert", message.body)
-        await self.publisher.publish(message)
+        await self.send(message)
+
+
+def stdout_delivery(diagnostics: RenderedTextDiagnostics | None = None) -> DeliveryProvider:
+    async def send(message: RenderedMessage, *, single_message: bool = False, silent: bool = False) -> None:
+        del single_message, silent
+        print(message.body)  # noqa: T201
+
+    return DeliveryProvider("plain", send, diagnostics=diagnostics)
+
+
+def telegram_delivery(
+    client: httpx.AsyncClient, token: str, chat_id: str, diagnostics: RenderedTextDiagnostics | None = None
+) -> DeliveryProvider:
+    url = f"https://api.telegram.org/bot{token}/sendMessage"
+
+    async def send(message: RenderedMessage, *, single_message: bool = False, silent: bool = False) -> None:
+        if single_message and message.visible_length > TELEGRAM_MAX_MESSAGE_LENGTH:
+            msg = "Telegram single message exceeds the platform limit"
+            raise DeliveryError(msg, reason="message-too-long")
+        chunks = (message.body,) if single_message else split_message(message.body, TELEGRAM_MAX_MESSAGE_LENGTH)
+        _LOGGER.info(
+            "Telegram delivery prepared: visible_characters=%d payload_characters=%d chunks=%d "
+            "single_message=%s silent=%s",
+            message.visible_length,
+            len(message.body),
+            len(chunks),
+            single_message,
+            silent,
+        )
+        await _publish_chunks(
+            "Telegram",
+            chunks,
+            message.visible_length,
+            diagnostics=diagnostics,
+            send_chunk=lambda chunk: client.post(
+                url,
+                json={
+                    "chat_id": chat_id,
+                    "text": chunk,
+                    "parse_mode": "HTML",
+                    "link_preview_options": {"is_disabled": True},
+                    "disable_notification": silent,
+                },
+                extensions=api_call_extensions("telegram", "send-message", response_error_handled=True),
+            ),
+            classify_error=telegram_error_reason,
+        )
+
+    return DeliveryProvider("telegram", send, single_message_limit=TELEGRAM_MAX_MESSAGE_LENGTH, diagnostics=diagnostics)
+
+
+def bark_delivery(  # noqa: PLR0913
+    client: httpx.AsyncClient,
+    device_key: str,
+    encryption_key: str | None = None,
+    encryption_iv: str | None = None,
+    diagnostics: RenderedTextDiagnostics | None = None,
+    *,
+    base_url: str = BARK_BASE_URL,
+    group: str = "weather-briefing",
+) -> DeliveryProvider:
+    if not device_key:
+        _fail("Bark device key must not be empty")
+    if (encryption_key is None) != (encryption_iv is None):
+        _fail("Bark encryption key and IV must be configured together")
+    if not group:
+        _fail("Bark group must not be empty")
+    url = f"{base_url.rstrip('/')}/push"
+    cipher = (
+        AESGCM(
+            _ascii(encryption_key, "Bark encryption key", {16, 24, 32}, "must contain 16, 24, or 32 ASCII characters")
+        )
+        if encryption_key
+        and encryption_iv
+        and _ascii(encryption_iv, "Bark GCM IV", {12}, "must contain exactly 12 ASCII characters")
+        else None
+    )
+
+    async def send(message: RenderedMessage, *, single_message: bool = False, silent: bool = False) -> None:
+        title, title_len = message.title, len(message.title or "")
+        body_limit = BARK_MAX_MESSAGE_LENGTH - title_len
+        if body_limit <= 0 or (single_message and title_len + len(message.body) > BARK_MAX_MESSAGE_LENGTH):
+            msg = "Bark message exceeds the platform limit"
+            raise DeliveryError(msg, reason="message-too-long")
+        chunks = (message.body,) if single_message else split_plain_message(message.body, body_limit)
+        _LOGGER.info(
+            "Bark delivery prepared: visible_characters=%d payload_characters=%d chunks=%d "
+            "single_message=%s silent=%s encrypted=%s",
+            message.visible_length,
+            sum(len(c) + title_len for c in chunks),
+            len(chunks),
+            single_message,
+            silent,
+            cipher is not None,
+        )
+
+        def payload(chunk: str) -> dict[str, object]:
+            params: dict[str, object] = {
+                "body": chunk,
+                "group": group,
+                "level": "passive" if silent else BARK_NOTIFICATION_LEVEL,
+                **({"title": title} if title else {}),
+            }
+            if cipher is not None:
+                ciphertext, iv = encrypt_bark_payload(cipher, params)
+                return {"device_key": device_key, "ciphertext": ciphertext, "iv": iv}
+            return {"device_key": device_key, **params}
+
+        await _publish_chunks(
+            "Bark",
+            chunks,
+            message.visible_length,
+            title=title,
+            diagnostics=diagnostics,
+            send_chunk=lambda chunk: client.post(
+                url, json=payload(chunk), extensions=api_call_extensions("bark", "push", response_error_handled=True)
+            ),
+            classify_error=bark_error_reason,
+            validate_response=_validate_bark_response,
+        )
+
+    return DeliveryProvider(
+        "bark", send, single_message_limit=BARK_MAX_MESSAGE_LENGTH, briefing_max_messages=2, diagnostics=diagnostics
+    )

@@ -253,11 +253,6 @@ class QWeatherProvider:
             output_language=self._output_language,
         )
 
-    async def fetch_for_date(
-        self, latitude: float, longitude: float, forecast_date: pendulum.Date
-    ) -> WeatherContextSnapshot:
-        return await self.fetch(latitude, longitude, forecast_date=forecast_date)
-
     async def _fetch_indices(
         self, loc: str, headers: dict[str, str], forecast_date: pendulum.Date | None, forecast_index: int | None
     ) -> tuple[dict[str, object], tuple[str, ...], bool]:

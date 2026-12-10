@@ -23,7 +23,7 @@ from .models import (
 )
 from .notification_decision import NotificationDecisionModel, assess_weather_notification
 from .time_utils import require_aware_datetime
-from .weather import CapabilityProviderSet, WeatherContextProvider, fetch_weather_context, snapshot_to_documents
+from .weather import CapabilityProviderSet, WeatherContextProvider, snapshot_to_documents
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -98,7 +98,7 @@ async def _collect_weather_documents(
     snapshots = (
         await provider.fetch_all(location.latitude, location.longitude, forecast_date=forecast_date)
         if isinstance(provider, CapabilityProviderSet)
-        else (await fetch_weather_context(provider, location.latitude, location.longitude, forecast_date),)
+        else (await provider.fetch(location.latitude, location.longitude, forecast_date=forecast_date),)
     )
     timed = tuple(item for snap in snapshots for item in _snapshot_docs_with_times(snap))
     if forecast_date is not None:
