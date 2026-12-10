@@ -6,7 +6,6 @@ import asyncio
 import logging
 from typing import TYPE_CHECKING
 
-from weather_briefing.capabilities import CapabilityProviderSet
 from weather_briefing.models import (
     AirQualityTimeKind,
     Article,
@@ -16,7 +15,12 @@ from weather_briefing.models import (
     WeatherContextSnapshot,
 )
 from weather_briefing.time_utils import require_aware_datetime
-from weather_briefing.weather import WeatherContextProvider, fetch_weather_context, snapshot_to_documents
+from weather_briefing.weather import (
+    CapabilityProviderSet,
+    WeatherContextProvider,
+    fetch_weather_context,
+    snapshot_to_documents,
+)
 
 if TYPE_CHECKING:
     import pendulum

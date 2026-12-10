@@ -1,34 +1,40 @@
-"""Weather contracts, provider adapters, composition, and context conversion."""
-
 from .base import (
-    DatedWeatherContextProvider,
+    CapabilityProviderSet,
     FallbackWeatherContextProvider,
     LoggedWeatherContextProvider,
+    RegionalWeatherProviderError,
     UnsupportedForecastDateError,
     WeatherContextError,
     WeatherContextProvider,
+    build_weather_provider,
     fetch_weather_context,
+    snapshot_to_documents,
+    weather_context_provider,
 )
-from .composition import AirQualitySupplementingWeatherProvider
-from .documents import snapshot_to_documents
-from .jma import JMA_LANGUAGE_SUPPORT, JMAJapanForecastProvider
-from .nea import NEA_LANGUAGE_SUPPORT, NEASingaporeNowcastProvider
 from .open_meteo import OPEN_METEO_LANGUAGE_SUPPORT, OpenMeteoProvider
-from .qweather import (
-    QWEATHER_LANGUAGE_SUPPORT,
-    QWeatherAuthenticator,
-    QWeatherJWTAuthenticator,
-    QWeatherProvider,
+from .qweather import QWEATHER_LANGUAGE_SUPPORT, QWeatherAuthenticator, QWeatherJWTAuthenticator, QWeatherProvider
+from .regional import JMA_LANGUAGE_SUPPORT, NEA_LANGUAGE_SUPPORT, JMAJapanForecastProvider, NEASingaporeNowcastProvider
+from .supplements import (
+    POLLEN_TYPES,
+    AirQualityError,
+    AirQualityProvider,
+    AQICNProvider,
+    air_quality_to_document,
+    allergen_guidance,
+    allergen_to_document,
+    health_guidance,
 )
-from .regional_errors import RegionalWeatherProviderError
 
 __all__ = [
     "JMA_LANGUAGE_SUPPORT",
     "NEA_LANGUAGE_SUPPORT",
     "OPEN_METEO_LANGUAGE_SUPPORT",
+    "POLLEN_TYPES",
     "QWEATHER_LANGUAGE_SUPPORT",
-    "AirQualitySupplementingWeatherProvider",
-    "DatedWeatherContextProvider",
+    "AQICNProvider",
+    "AirQualityError",
+    "AirQualityProvider",
+    "CapabilityProviderSet",
     "FallbackWeatherContextProvider",
     "JMAJapanForecastProvider",
     "LoggedWeatherContextProvider",
@@ -41,6 +47,12 @@ __all__ = [
     "UnsupportedForecastDateError",
     "WeatherContextError",
     "WeatherContextProvider",
+    "air_quality_to_document",
+    "allergen_guidance",
+    "allergen_to_document",
+    "build_weather_provider",
     "fetch_weather_context",
+    "health_guidance",
     "snapshot_to_documents",
+    "weather_context_provider",
 ]
