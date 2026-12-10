@@ -169,9 +169,9 @@ async def publish_chunks(  # noqa: PLR0913
     classify_error: Callable[[httpx.Response], tuple[str, bool]],
     validate_response: Callable[[httpx.Response], None] | None = None,
 ) -> None:
-    log_text, title_len = sensitive_logging_enabled(diagnostics, _LOGGER, "Rendered text"), len(title or "")
+    title_len = len(title or "")
     for idx, chunk in enumerate(chunks, start=1):
-        if log_text:
+        if sensitive_logging_enabled(diagnostics, _LOGGER, "Rendered text"):
             stage = f"{platform.lower()}-chunk-{idx}-of-{len(chunks)}"
             if title is not None:
                 _LOGGER.debug("Sensitive rendered text diagnostic: stage=%s title=%r body=%r", stage, title, chunk)

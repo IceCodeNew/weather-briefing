@@ -26,8 +26,8 @@ def sensitive_logging_enabled(diagnostics: RenderedTextDiagnostics | None, logge
         return False
     try:
         return diagnostics.rendered_text_logging_enabled()
-    except Exception:
-        logger.warning("%s diagnostic state check failed", label, exc_info=True)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("%s diagnostic state check failed error_type=%s", label, type(exc).__name__)
         return False
 
 

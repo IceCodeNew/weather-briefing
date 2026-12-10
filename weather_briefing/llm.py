@@ -274,14 +274,13 @@ class AnyLLMStructuredProvider:
         return decode_response(response, model_cls)
 
     async def summarize(self, system_prompt: str, payload: dict[str, object]) -> dict[str, object]:
-        log_sensitive = sensitive_logging_enabled(self._diagnostics, _LOGGER, "Sensitive LLM")
         _LOGGER.debug(
             "LLM request prepared: provider=%s model=%r max_output_tokens=%d",
             self._provider,
             self._model,
             self._max_output_tokens,
         )
-        if log_sensitive:
+        if sensitive_logging_enabled(self._diagnostics, _LOGGER, "Sensitive LLM"):
             _LOGGER.debug(
                 "Sensitive LLM request diagnostic: provider=%s model=%s system_prompt=%r payload=%r",
                 self._provider,
@@ -290,7 +289,7 @@ class AnyLLMStructuredProvider:
                 payload,
             )
         result = (await self._request(system_prompt, payload, LLMStructuredOutput)).model_dump(mode="json")
-        if log_sensitive:
+        if sensitive_logging_enabled(self._diagnostics, _LOGGER, "Sensitive LLM"):
             _LOGGER.debug(
                 "Sensitive LLM response diagnostic: provider=%s model=%s payload=%r",
                 self._provider,

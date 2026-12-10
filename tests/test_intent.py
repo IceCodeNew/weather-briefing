@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import httpx
+import pendulum
 import pytest
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
@@ -1218,3 +1219,32 @@ def test_invalid_coordinates_stop_the_cli_before_a_forecast(
         cli.main()
     assert error.value.code == 1
     assert "ConfigurationError" in capsys.readouterr().err
+
+
+async def test_diagnostic_expiry_during_generation_keeps_response_out_of_logs(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _base_env(monkeypatch, tmp_path, {"DEBUG": "true"})
+    _write_json(tmp_path / "locations.json", [{"id": "test", "name": "Test", "latitude": 0, "longitude": 0}])
+    monkeypatch.setattr(logging.getLogger("weather_briefing"), "handlers", [])
+    clock = pendulum.datetime(2026, 6, 15, tz="UTC")
+    monkeypatch.setattr(pendulum, "now", lambda *_a, **_kw: clock)
+    args = ["weather-briefing", "diagnostics", "rendered-text"]
+    monkeypatch.setattr("sys.argv", [*args, "enable", "--for", "15m"])
+    cli.main()
+
+    def complete(*_args: object) -> dict[str, object]:
+        nonlocal clock
+        clock = clock.add(minutes=16)
+        return _valid_forecast_json("weather:open-meteo", "allergen:open-meteo")
+
+    def handle_http(request: httpx.Request) -> httpx.Response:
+        data = _open_meteo_air_quality_json() if request.url.path == "/v1/air-quality" else _open_meteo_weather_json()
+        return httpx.Response(200, json=data)
+
+    _patch_network_and_llm(monkeypatch, handle_http, lambda *_a, **_kw: _FakeAnyLLMClient(complete))
+    await cli.run("forecast", enforce_window=False, at="2026-06-15T08:00:00+08:00")
+    output = capsys.readouterr()
+    assert "Sensitive LLM request diagnostic" in output.err
+    assert "Warm and mostly clear today" in output.out
+    assert "Warm and mostly clear today" not in output.err
