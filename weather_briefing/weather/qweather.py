@@ -4,7 +4,7 @@ import base64
 import binascii
 import logging
 import time
-from typing import TYPE_CHECKING, NoReturn
+from typing import TYPE_CHECKING
 
 import httpx
 import jwt
@@ -13,7 +13,16 @@ from weather_briefing.i18n import localization_table, localized_labels, match_la
 from weather_briefing.models import AirQualitySnapshot, AirQualityTimeKind, WeatherContextSnapshot
 from weather_briefing.time_utils import parse_datetime_with_default_timezone
 
-from . import WeatherContextError, _fail, _float_value, _http_json, _is_str_dict, _safe_provider_error
+from . import (
+    WeatherContextError,
+    _fail,
+    _float_value,
+    _http_json,
+    _is_str_dict,
+    _resp_fail,
+    _RespError,
+    _safe_provider_error,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -35,14 +44,6 @@ _REQUIRED_DAILY_FIELDS = (
     "humidity",
     "precip",
 )
-
-
-class _RespError(ValueError):
-    pass
-
-
-def _resp_fail(msg: str) -> NoReturn:
-    raise _RespError(msg)
 
 
 class QWeatherJWTAuthenticator:

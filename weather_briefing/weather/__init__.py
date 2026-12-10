@@ -107,6 +107,14 @@ class WeatherContextProvider(Protocol):
     ) -> WeatherContextSnapshot: ...
 
 
+class _RespError(ValueError):
+    pass
+
+
+def _resp_fail(msg: str) -> NoReturn:
+    raise _RespError(msg)
+
+
 def _fail(msg: str) -> NoReturn:
     raise WeatherContextError(msg)
 

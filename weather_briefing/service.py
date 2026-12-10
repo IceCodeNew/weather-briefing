@@ -51,12 +51,10 @@ async def _collect_rss_articles(
                 continue
             _LOGGER.warning("RSS source %s failed: %s", cfg.id, result)
             fetched.append(())
-            state.record_source_check(cfg.id, now, None)
-            state.record_rss_fetch_failure(cfg.id)
+            state.record_rss_check(cfg.id, now, failed=True)
         else:
             fetched.append(result)
-            state.record_source_check(cfg.id, now, max((a.published_at for a in result), default=None))
-            state.record_rss_fetch_success(cfg.id)
+            state.record_rss_check(cfg.id, now, max((a.published_at for a in result), default=None))
     if pending_cancel is not None:
         raise pending_cancel
     articles = tuple(a for group in fetched for a in group)
@@ -448,7 +446,7 @@ class BriefingService:
                 "Weather RSS sources repeatedly failed",
                 f"The following RSS sources failed for at least {self._settings.rss_failure_threshold} "
                 f"consecutive scheduled runs: {', '.join(failed)}",
-                lambda: self._state.mark_rss_failure_alerted(tuple(failed), now),
+                lambda: self._state.mark_rss_alerted("failure", tuple(failed), now),
             )
         if stale := self._state.stale_sources_requiring_alert(feed_ids, now, self._settings.rss_stale_hours):
             _LOGGER.warning("Stale RSS source(s): %s", ", ".join(stale))
@@ -456,7 +454,7 @@ class BriefingService:
                 "Weather RSS sources have not updated",
                 f"The following sources have no new articles within the configured "
                 f"{self._settings.rss_stale_hours}-hour threshold: {', '.join(stale)}",
-                lambda: self._state.mark_stale_sources_alerted(tuple(stale), now),
+                lambda: self._state.mark_rss_alerted("stale", tuple(stale), now),
             )
 
     async def _try_alert(self, title: str, body: str, on_sent: Callable[[], None]) -> None:

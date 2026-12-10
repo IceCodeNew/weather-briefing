@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 from contextlib import suppress
-from typing import TYPE_CHECKING, NoReturn
+from typing import TYPE_CHECKING
 
 import httpx
 
@@ -22,6 +22,8 @@ from . import (
     _float_value,
     _http_json,
     _is_str_dict,
+    _resp_fail,
+    _RespError,
     _safe_provider_error,
     allergen_guidance,
     health_guidance,
@@ -68,14 +70,6 @@ _WMO_CODES = {
     96: "Thunderstorm with slight hail",
     99: "Thunderstorm with heavy hail",
 }
-
-
-class _RespError(ValueError):
-    pass
-
-
-def _resp_fail(msg: str) -> NoReturn:
-    raise _RespError(msg)
 
 
 def _series(mapping: dict[str, object], field: str) -> list[object]:

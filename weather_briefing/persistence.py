@@ -143,6 +143,10 @@ def _decode_json_dict(value: object, label: str) -> dict[str, object]:
     return decoded
 
 
+def _jdump(value: object) -> str:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
 def _article_from_row(r: sqlite3.Row) -> Article:
     return Article(
         str(r["id"]),
@@ -293,11 +297,7 @@ class SQLiteStateStore(_SQLiteBase):
                 ],
             )
             if body is not None:
-                encoded = (
-                    json.dumps(dict(notification_payload), ensure_ascii=False, separators=(",", ":"))
-                    if notification_payload is not None
-                    else None
-                )
+                encoded = _jdump(dict(notification_payload)) if notification_payload is not None else None
                 self._conn.execute(
                     "INSERT INTO briefings(kind, body, published_at, notification_payload) VALUES (?, ?, ?, ?)",
                     (kind, body, ts_str, encoded),
@@ -318,9 +318,8 @@ class SQLiteStateStore(_SQLiteBase):
                     if existing is None or bool(set(w.source_ids) & confirmed)
                     else _parse_time(existing["last_confirmed_at"])
                 )
-                payload = json.dumps(
-                    {"id": w.id, "title": w.title, "status": w.status, "detail": w.detail, "source_ids": w.source_ids},
-                    ensure_ascii=False,
+                payload = _jdump(
+                    {"id": w.id, "title": w.title, "status": w.status, "detail": w.detail, "source_ids": w.source_ids}
                 )
                 self._conn.execute(
                     "INSERT INTO warnings(id, payload, last_confirmed_at) VALUES (?, ?, ?) "
@@ -450,21 +449,36 @@ class SQLiteStateStore(_SQLiteBase):
         )
         return tuple(_stored_warning(r) for r in rows)
 
-    def record_source_check(
-        self, source_id: str, checked_at: pendulum.DateTime, latest_at: pendulum.DateTime | None
+    def record_rss_check(
+        self,
+        source_id: str,
+        checked_at: pendulum.DateTime,
+        latest_at: pendulum.DateTime | None = None,
+        *,
+        failed: bool = False,
     ) -> None:
-        self._exec(
-            """INSERT INTO source_health(source_id, first_checked_at, last_article_at, stale_alerted_at)
-            VALUES (?, ?, ?, NULL) ON CONFLICT(source_id) DO UPDATE SET
-                stale_alerted_at = CASE WHEN excluded.last_article_at IS NOT NULL
-                    AND (source_health.last_article_at IS NULL
-                        OR excluded.last_article_at > source_health.last_article_at)
-                    THEN NULL ELSE source_health.stale_alerted_at END,
-                last_article_at = CASE WHEN source_health.last_article_at IS NULL
-                    OR excluded.last_article_at > source_health.last_article_at
-                    THEN excluded.last_article_at ELSE source_health.last_article_at END""",
-            (source_id, _ts(checked_at), _ts(latest_at) if latest_at else None),
-        )
+        with self._conn:
+            self._conn.execute(
+                """INSERT INTO source_health(source_id, first_checked_at, last_article_at, stale_alerted_at)
+                VALUES (?, ?, ?, NULL) ON CONFLICT(source_id) DO UPDATE SET
+                    stale_alerted_at = CASE WHEN excluded.last_article_at IS NOT NULL
+                        AND (source_health.last_article_at IS NULL
+                            OR excluded.last_article_at > source_health.last_article_at)
+                        THEN NULL ELSE source_health.stale_alerted_at END,
+                    last_article_at = CASE WHEN source_health.last_article_at IS NULL
+                        OR excluded.last_article_at > source_health.last_article_at
+                        THEN excluded.last_article_at ELSE source_health.last_article_at END""",
+                (source_id, _ts(checked_at), _ts(latest_at) if latest_at else None),
+            )
+            if failed:
+                self._conn.execute(
+                    "INSERT INTO rss_failure_tracker(source_id, consecutive_failures, failure_alerted_at) "
+                    "VALUES (?, 1, NULL) ON CONFLICT(source_id) DO UPDATE "
+                    "SET consecutive_failures = consecutive_failures + 1",
+                    (source_id,),
+                )
+            else:
+                self._conn.execute("DELETE FROM rss_failure_tracker WHERE source_id = ?", (source_id,))
 
     def stale_sources_requiring_alert(
         self, source_ids: tuple[str, ...], now: pendulum.DateTime, stale_hours: int
@@ -486,18 +500,16 @@ class SQLiteStateStore(_SQLiteBase):
             and _parse_time(r["last_article_at"] or r["first_checked_at"]) < cutoff
         ]
 
-    def _mark_sources_alerted(
-        self, table: str, column: str, source_ids: tuple[str, ...], alerted_at: pendulum.DateTime
-    ) -> None:
+    def mark_rss_alerted(self, kind: str, source_ids: tuple[str, ...], alerted_at: pendulum.DateTime) -> None:
+        table, col = (
+            ("source_health", "stale_alerted_at") if kind == "stale" else ("rss_failure_tracker", "failure_alerted_at")
+        )
         ts_str = _ts(alerted_at)
         if source_ids:
             self._exec(
-                f"UPDATE {table} SET {column} = ? WHERE source_id IN ({_in(len(source_ids))})",  # noqa: S608
+                f"UPDATE {table} SET {col} = ? WHERE source_id IN ({_in(len(source_ids))})",  # noqa: S608
                 (ts_str, *source_ids),
             )
-
-    def mark_stale_sources_alerted(self, source_ids: tuple[str, ...], alerted_at: pendulum.DateTime) -> None:
-        self._mark_sources_alerted("source_health", "stale_alerted_at", source_ids, alerted_at)
 
     def record_failure(self) -> int:
         row = self._exec_one(
@@ -512,18 +524,6 @@ class SQLiteStateStore(_SQLiteBase):
     def mark_task_failure_alerted(self, alerted_at: pendulum.DateTime) -> None:
         self._exec("INSERT OR REPLACE INTO task_failure_alert(singleton, alerted_at) VALUES (1, ?)", (_ts(alerted_at),))
 
-    def record_rss_fetch_failure(self, source_id: str) -> int:
-        row = self._exec_one(
-            "INSERT INTO rss_failure_tracker(source_id, consecutive_failures, failure_alerted_at) VALUES (?, 1, NULL) "
-            "ON CONFLICT(source_id) DO UPDATE SET consecutive_failures = consecutive_failures + 1 "
-            "RETURNING consecutive_failures",
-            (source_id,),
-        )
-        return int(row["consecutive_failures"])
-
-    def record_rss_fetch_success(self, source_id: str) -> None:
-        self._exec("DELETE FROM rss_failure_tracker WHERE source_id = ?", (source_id,))
-
     def rss_sources_requiring_failure_alert(self, source_ids: tuple[str, ...], threshold: int) -> list[str]:
         if not source_ids:
             return []
@@ -533,9 +533,6 @@ class SQLiteStateStore(_SQLiteBase):
             (*source_ids, threshold),
         )
         return [str(r["source_id"]) for r in rows]
-
-    def mark_rss_failure_alerted(self, source_ids: tuple[str, ...], alerted_at: pendulum.DateTime) -> None:
-        self._mark_sources_alerted("rss_failure_tracker", "failure_alerted_at", source_ids, alerted_at)
 
     # Service-status methods own transactions and must not run inside commit_result().
     def service_status_message_state(self, source_id: str, incident_id: str) -> ServiceStatusMessageState | None:
@@ -615,7 +612,7 @@ class SQLiteStateStore(_SQLiteBase):
                 message.title,
                 message.status,
                 message.body,
-                json.dumps([s.value for s in message.surfaces], ensure_ascii=False, separators=(",", ":")),
+                _jdump([s.value for s in message.surfaces]),
                 _ts(handled_at),
                 source_id,
                 message.incident_id,

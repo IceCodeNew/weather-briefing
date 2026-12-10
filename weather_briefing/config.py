@@ -16,7 +16,12 @@ from apscheduler.triggers.cron import CronTrigger
 from soupsieve import SelectorSyntaxError
 from soupsieve import compile as compile_selector
 
-from .delivery import BARK_BASE_URL, BARK_DEFAULT_LLM_MAX_OUTPUT_TOKENS, BARK_MAX_MESSAGE_LENGTH
+from .delivery import (
+    BARK_BASE_URL,
+    BARK_DEFAULT_LLM_MAX_OUTPUT_TOKENS,
+    BARK_MAX_MESSAGE_LENGTH,
+    validate_bark_ascii,
+)
 from .i18n import normalize_language_tag
 from .llm import UNSUPPORTED_DEFAULT_HEADER_PROVIDERS, UNSUPPORTED_JSON_OBJECT_PROVIDERS
 from .models import (
@@ -397,23 +402,19 @@ def _validate_llm_provider(setting_name: str, provider: str, headers_name: str, 
         _fail(f"{setting_name} does not support required JSON Object output: {provider}")
 
 
-def _validate_bark_ascii(name: str, value: str | None, lengths: set[int], length_msg: str) -> None:
-    if value is None:
-        return
-    try:
-        raw = value.encode("ascii")
-    except UnicodeEncodeError as exc:
-        _fail(f"{name} must contain only ASCII characters", exc)
-    if len(raw) not in lengths:
-        _fail(f"{name} {length_msg}")
-
-
 def _parse_bark_settings() -> tuple[str, str, str, str | None, str | None]:
     if (device_key := _opt_env("BARK_DEVICE_KEY")) is None:
         _fail("Missing required environment variable: BARK_DEVICE_KEY")
     enc_key, enc_iv = _opt_env("BARK_ENCRYPTION_KEY"), _opt_env("BARK_ENCRYPTION_IV")
-    _validate_bark_ascii("BARK_ENCRYPTION_KEY", enc_key, {16, 24, 32}, "must contain 16, 24, or 32 ASCII characters")
-    _validate_bark_ascii("BARK_ENCRYPTION_IV", enc_iv, {12}, "must contain exactly 12 ASCII characters")
+    try:
+        if enc_key is not None:
+            validate_bark_ascii(
+                enc_key, "BARK_ENCRYPTION_KEY", {16, 24, 32}, "must contain 16, 24, or 32 ASCII characters"
+            )
+        if enc_iv is not None:
+            validate_bark_ascii(enc_iv, "BARK_ENCRYPTION_IV", {12}, "must contain exactly 12 ASCII characters")
+    except ValueError as exc:
+        _fail(str(exc), exc)
     if (enc_key is None) != (enc_iv is None):
         _fail("BARK_ENCRYPTION_KEY and BARK_ENCRYPTION_IV must be configured together")
     base_url = _env("BARK_BASE_URL", BARK_BASE_URL).rstrip("/")

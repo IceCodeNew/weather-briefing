@@ -72,24 +72,15 @@ class LoggedAsyncClient(httpx.AsyncClient):
             )
             raise
         elapsed = round((time.monotonic() - started) * 1000)
-        if response.is_error and request.extensions.get(_HANDLED_EXT) is not True:
-            _LOGGER.warning(
-                "API call failed provider=%s operation=%s method=%s duration_ms=%d status_code=%d",
-                provider,
-                operation,
-                method,
-                elapsed,
-                response.status_code,
-            )
-        else:
-            event = "returned handled error" if response.is_error else "succeeded"
-            _LOGGER.info(
-                "API call %s provider=%s operation=%s method=%s duration_ms=%d status_code=%d",
-                event,
-                provider,
-                operation,
-                method,
-                elapsed,
-                response.status_code,
-            )
+        unhandled_err = response.is_error and request.extensions.get(_HANDLED_EXT) is not True
+        event = "failed" if unhandled_err else ("returned handled error" if response.is_error else "succeeded")
+        (_LOGGER.warning if unhandled_err else _LOGGER.info)(
+            "API call %s provider=%s operation=%s method=%s duration_ms=%d status_code=%d",
+            event,
+            provider,
+            operation,
+            method,
+            elapsed,
+            response.status_code,
+        )
         return response

@@ -362,7 +362,7 @@ def telegram_error_reason(response: httpx.Response) -> tuple[str, bool]:
     return reason, reason in _TG_UNAVAILABLE
 
 
-def _ascii(value: str, label: str, lengths: set[int], length_msg: str) -> bytes:
+def validate_bark_ascii(value: str, label: str, lengths: set[int], length_msg: str) -> bytes:
     try:
         raw = value.encode("ascii")
     except UnicodeEncodeError as exc:
@@ -540,11 +540,13 @@ def bark_delivery(  # noqa: PLR0913
     url = f"{base_url.rstrip('/')}/push"
     cipher = (
         AESGCM(
-            _ascii(encryption_key, "Bark encryption key", {16, 24, 32}, "must contain 16, 24, or 32 ASCII characters")
+            validate_bark_ascii(
+                encryption_key, "Bark encryption key", {16, 24, 32}, "must contain 16, 24, or 32 ASCII characters"
+            )
         )
         if encryption_key
         and encryption_iv
-        and _ascii(encryption_iv, "Bark GCM IV", {12}, "must contain exactly 12 ASCII characters")
+        and validate_bark_ascii(encryption_iv, "Bark GCM IV", {12}, "must contain exactly 12 ASCII characters")
         else None
     )
 
