@@ -147,8 +147,11 @@ def bounded_context_history(
                 break
         else:
             overflows.append(HistoricalContextOverflow(doc.id, role, "character_limit", _fingerprint(role, doc)))
+    references: dict[str, SourceDocument] = {}
+    for doc, _, _ in selected:
+        references.setdefault(doc.id, doc)
     return BoundedContextHistory(
         payload=[e for _, _, e in selected],
-        documents=tuple({doc.id: doc for doc, _, _ in selected}.values()),
+        documents=tuple(references.values()),
         overflows=tuple(overflows),
     )
