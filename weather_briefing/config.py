@@ -214,7 +214,7 @@ def _valid_coord(value: object, lo: float, hi: float) -> bool:
     return not isinstance(value, bool) and isinstance(value, int | float) and math.isfinite(value) and lo <= value <= hi
 
 
-def load_locations(path: Path) -> tuple[LocationSpec, ...]:  # noqa: C901, PLR0912
+def load_locations(path: Path) -> tuple[LocationSpec, ...]:  # noqa: C901
     if not (items := _json_file(path)):
         _fail(f"Configure at least one location in {path}")
     locations: list[LocationSpec] = []
@@ -240,14 +240,13 @@ def load_locations(path: Path) -> tuple[LocationSpec, ...]:  # noqa: C901, PLR09
             _fail(f"Location {loc_id} longitude is out of range")
         if name is None and lat is None:
             _fail(f"Location {loc_id} must provide a name or coordinates")
-        if not isinstance(lang_raw := item.get("language", "en"), str):
-            _fail(f"{ip}.language must be a basic BCP 47-like language tag")
+        lang_raw, jma_raw = item.get("language", "en"), item.get("jma_office_code")
         try:
+            if not isinstance(lang_raw, str):
+                raise TypeError  # noqa: TRY301
             lang = normalize_language_tag(lang_raw)
-        except ValueError as exc:
+        except (TypeError, ValueError) as exc:
             _fail(f"{ip}.language must be a basic BCP 47-like language tag", exc)
-        if (jma_raw := item.get("jma_office_code")) is not None and not isinstance(jma_raw, str):
-            _fail(f"{ip}.jma_office_code must be a six-digit JMA office code")
         try:
             jma_code = normalize_jma_office_code(jma_raw)
         except ValueError as exc:
@@ -258,9 +257,7 @@ def load_locations(path: Path) -> tuple[LocationSpec, ...]:  # noqa: C901, PLR09
 
 
 def backfill_location_fields(  # noqa: C901, PLR0912
-    path: Path,
-    configured: tuple[LocationSpec, ...],
-    resolved: tuple[ResolvedLocation, ...],
+    path: Path, configured: tuple[LocationSpec, ...], resolved: tuple[ResolvedLocation, ...]
 ) -> bool:
     by_id = {loc.id: loc for loc in resolved if not loc.precision_reduced}
     updates: dict[str, dict[str, str | float]] = {}
@@ -269,9 +266,11 @@ def backfill_location_fields(  # noqa: C901, PLR0912
             continue
         fields: dict[str, str | float] = {}
         if loc.name is None:
-            if not isinstance(res.name, str) or not res.name.strip():
-                _fail(f"Resolved name for location {loc.id} is invalid")
-            fields["name"] = res.name.strip()
+            fields["name"] = (
+                res.name.strip()
+                if isinstance(res.name, str) and res.name.strip()
+                else _fail(f"Resolved name for location {loc.id} is invalid")
+            )
         if loc.latitude is None and loc.longitude is None:
             if not _valid_coord(res.latitude, -90, 90):
                 _fail(f"Resolved latitude for location {loc.id} is invalid")
@@ -288,15 +287,12 @@ def backfill_location_fields(  # noqa: C901, PLR0912
             items = _json_array(path, fh.read())
             changed = False
             for item in items:
-                if not isinstance(loc_id := item.get("id"), str) or loc_id not in updates:
+                if not isinstance(loc_id := item.get("id"), str) or not (upd := updates.get(loc_id)):
                     continue
-                fields = updates[loc_id]
-                if "name" in fields and item.get("name") is None:
-                    item["name"] = fields["name"]
-                    changed = True
-                if "latitude" in fields and item.get("latitude") is None and item.get("longitude") is None:
-                    item["latitude"], item["longitude"] = fields["latitude"], fields["longitude"]
-                    changed = True
+                if "name" in upd and item.get("name") is None:
+                    item["name"], changed = upd["name"], True
+                if "latitude" in upd and item.get("latitude") is None and item.get("longitude") is None:
+                    item["latitude"], item["longitude"], changed = upd["latitude"], upd["longitude"], True
             if not changed:
                 return False
             fh.seek(0)

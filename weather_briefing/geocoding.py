@@ -91,17 +91,6 @@ def _required_name(location: LocationSpec) -> str:
     )
 
 
-def _log_selection(provider: str, location_id: str, attempt: int, count: int, outcome: str) -> None:
-    _LOGGER.info(
-        "Geocoding candidate selection provider=%s location_id=%s query_attempt=%d candidate_count=%d outcome=%s",
-        provider,
-        location_id,
-        attempt,
-        count,
-        outcome,
-    )
-
-
 def _resolved(  # noqa: PLR0913
     loc_id: str,
     name: str,
@@ -128,13 +117,17 @@ def _select_candidate(  # noqa: PLR0913
     describe: Callable[[dict[str, Any]], str],
 ) -> dict[str, Any] | None:
     if not isinstance(results, list):
-        _log_selection(provider, location_id, attempt, 0, "invalid-response")
-        return None
-    match = next(
-        (item for item in results if isinstance(item, dict) and location_name_matches(name, describe(item))), None
-    )
-    _log_selection(
-        provider, location_id, attempt, len(results), "matched" if match else ("no-match" if results else "no-results")
+        match, count, outcome = None, 0, "invalid-response"
+    else:
+        match = next((i for i in results if isinstance(i, dict) and location_name_matches(name, describe(i))), None)
+        count, outcome = len(results), ("matched" if match else ("no-match" if results else "no-results"))
+    _LOGGER.info(
+        "Geocoding candidate selection provider=%s location_id=%s query_attempt=%d candidate_count=%d outcome=%s",
+        provider,
+        location_id,
+        attempt,
+        count,
+        outcome,
     )
     return match
 
@@ -213,6 +206,15 @@ class NominatimGeocodingProvider:
         res.raise_for_status()
         return res.json()
 
+    @staticmethod
+    def _parse_address(address: object, admin_keys: tuple[str, ...]) -> tuple[str | None, str | None]:
+        if not isinstance(address, dict):
+            msg = "Nominatim address must be an object"
+            raise TypeError(msg)
+        country = str(address.get("country_code", "")).upper() or None
+        admin = next((s for k in admin_keys if (s := str(address.get(k) or "").strip())), None)
+        return country, admin
+
     async def geocode(self, location: LocationSpec) -> ResolvedLocation:
         name = _required_name(location)
         async with self._lock:
@@ -241,16 +243,14 @@ class NominatimGeocodingProvider:
             if result is None:
                 _fail(f"Nominatim geocoding returned no result for location: {location.id}")
             try:
-                if not isinstance(address := result.get("address", {}), dict):
-                    msg = "Nominatim address must be an object"
-                    raise TypeError(msg)  # noqa: TRY301
+                country, admin = self._parse_address(result.get("address", {}), ("state", "province"))
                 return _resolved(
                     location.id,
                     name,
                     float(result["lat"]),
                     float(result["lon"]),
-                    country=str(address.get("country_code", "")).upper() or None,
-                    admin=str(address.get("state") or address.get("province") or "").strip() or None,
+                    country=country,
+                    admin=admin,
                     matched_name=str(result.get("display_name", "")).strip() or name,
                 )
             except (KeyError, TypeError, ValueError, AttributeError) as exc:
@@ -270,20 +270,20 @@ class NominatimGeocodingProvider:
                     {"lat": location.latitude, "lon": location.longitude, "format": "jsonv2", "addressdetails": 1},
                     "reverse-geocoding",
                 )
-                if not isinstance(result, dict) or not isinstance(address := result.get("address", {}), dict):
+                if not isinstance(result, dict):
                     msg = "Nominatim reverse response must be an object"
                     raise TypeError(msg)  # noqa: TRY301
                 if not (display_name := str(result.get("display_name", "")).strip()):
                     msg = "Nominatim reverse response has no display name"
                     raise ValueError(msg)  # noqa: TRY301
+                country, admin = self._parse_address(result.get("address", {}), ("state", "province", "region"))
                 return _resolved(
                     location.id,
                     display_name,
                     location.latitude,
                     location.longitude,
-                    country=str(address.get("country_code", "")).upper() or None,
-                    admin=str(address.get("state") or address.get("province") or address.get("region") or "").strip()
-                    or None,
+                    country=country,
+                    admin=admin,
                     matched_name=display_name,
                 )
             except (httpx.HTTPError, TypeError, ValueError, AttributeError) as exc:
@@ -300,7 +300,6 @@ class CachedLocationResolver:
         cache_path: Path,
         *,
         reverse_provider: NominatimGeocodingProvider | None = None,
-        reduce_precision: bool = True,
     ) -> None:
         self._providers: tuple[GeocodingProvider, ...] = (
             tuple(providers) if isinstance(providers, Sequence) else (providers,)
@@ -308,16 +307,13 @@ class CachedLocationResolver:
         if not self._providers:
             msg = "At least one geocoding provider is required"
             raise ValueError(msg)
-        self._cache_path, self._reverse_provider, self._reduce_precision = (
-            cache_path,
-            reverse_provider,
-            reduce_precision,
-        )
+        self._cache_path, self._reverse_provider = cache_path, reverse_provider
 
     async def resolve(self, location: LocationSpec) -> tuple[ResolvedLocation, bool]:
         name = (location.name or "").strip() or None
         if location.latitude is not None and location.longitude is not None:
             if name is not None:
+                is_cn = possibly_mainland_china(location.latitude, location.longitude)
                 return (
                     ResolvedLocation(
                         location.id,
@@ -327,7 +323,7 @@ class CachedLocationResolver:
                         None,
                         None,
                         None,
-                        possibly_mainland_china(location.latitude, location.longitude),
+                        is_cn,
                         summary_language=location.summary_language,
                         jma_office_code=location.jma_office_code,
                     ),
@@ -335,9 +331,11 @@ class CachedLocationResolver:
                 )
             if (reverse := self._reverse_provider) is None:
                 _fail(f"No reverse geocoder configured for location: {location.id}")
-            key = f"{location.id}:coords:{location.latitude:.7f},{location.longitude:.7f}"
             return await self._resolve_cached(
-                location, key, "reverse geocoding", lambda: reverse.reverse_geocode(location)
+                location,
+                f"{location.id}:coords:{location.latitude:.7f},{location.longitude:.7f}",
+                "reverse geocoding",
+                lambda: reverse.reverse_geocode(location),
             )
         required = _required_name(location)
         return await self._resolve_cached(
@@ -345,35 +343,19 @@ class CachedLocationResolver:
         )
 
     async def _geocode_forward(self, location: LocationSpec, name: str) -> ResolvedLocation:
-        try:
-            return await self._try_providers(location)
-        except GeocodingError as exc:
-            last_error = exc
-        if self._reduce_precision:
-            for reduced in lower_precision_location_names(name):
+        last_error: GeocodingError | None = None
+        for idx, query in enumerate((name, *lower_precision_location_names(name))):
+            target = location if idx == 0 else replace(location, name=query)
+            for provider in self._providers:
                 try:
-                    resolved = await self._try_providers(replace(location, name=reduced))
+                    resolved = await provider.geocode(target)
                 except GeocodingError as exc:
                     last_error = exc
-                    continue
-                return replace(resolved, name=name, precision_reduced=True)
-            detail = f" ({last_error.cause_type.__name__})" if last_error.cause_type is not None else ""
-            _fail(
-                f"No geocoder could resolve location at a safe precision: {location.id}{detail}",
-                cause_type=last_error.cause_type,
-            )
-        raise last_error
-
-    async def _try_providers(self, location: LocationSpec) -> ResolvedLocation:
-        last_error: GeocodingError | None = None
-        for provider in self._providers:
-            try:
-                return await provider.geocode(location)
-            except GeocodingError as exc:
-                last_error = exc
+                else:
+                    return resolved if idx == 0 else replace(resolved, name=name, precision_reduced=True)
         cause = last_error.cause_type if last_error else None
         detail = f" ({cause.__name__})" if cause is not None else ""
-        _fail(f"No geocoder could resolve location: {location.id}{detail}", cause_type=cause)
+        _fail(f"No geocoder could resolve location at a safe precision: {location.id}{detail}", cause_type=cause)
 
     async def _resolve_cached(
         self, location: LocationSpec, cache_key: str, label: str, fetch: Callable[[], Awaitable[ResolvedLocation]]

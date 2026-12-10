@@ -133,23 +133,23 @@ def _build_delivery(
     if selected == PublisherName.STDOUT:
         return stdout_delivery(diagnostics)
     if selected == PublisherName.TELEGRAM:
-        if not settings.telegram_bot_token or not settings.telegram_chat_id:
-            msg = "Telegram publisher requires TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID"
-            raise ValueError(msg)
-        return telegram_delivery(client, settings.telegram_bot_token, settings.telegram_chat_id, diagnostics)
+        if settings.telegram_bot_token and settings.telegram_chat_id:
+            return telegram_delivery(client, settings.telegram_bot_token, settings.telegram_chat_id, diagnostics)
+        msg = "Telegram publisher requires TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID"
+        raise ValueError(msg)
     if selected == PublisherName.BARK:
-        if not settings.bark_device_key:
-            msg = "Bark publisher requires BARK_DEVICE_KEY"
-            raise ValueError(msg)
-        return bark_delivery(
-            client,
-            settings.bark_device_key,
-            settings.bark_encryption_key,
-            settings.bark_encryption_iv,
-            diagnostics,
-            base_url=settings.bark_base_url,
-            group=settings.bark_group,
-        )
+        if settings.bark_device_key:
+            return bark_delivery(
+                client,
+                settings.bark_device_key,
+                settings.bark_encryption_key,
+                settings.bark_encryption_iv,
+                diagnostics,
+                base_url=settings.bark_base_url,
+                group=settings.bark_group,
+            )
+        msg = "Bark publisher requires BARK_DEVICE_KEY"
+        raise ValueError(msg)
     msg = f"Unsupported publisher: {selected}"
     raise ValueError(msg)
 
@@ -166,8 +166,7 @@ async def _build_llm(settings: Settings, diagnostics: RenderedTextDiagnostics | 
     )
     if settings.llm_fallback_provider is None or settings.llm_fallback_model is None:
         return primary
-    async with AsyncExitStack() as stack:
-        stack.push_async_callback(primary.aclose)
+    try:
         fallback = create_any_llm_provider(
             settings.llm_fallback_provider,
             settings.llm_fallback_model,
@@ -175,12 +174,12 @@ async def _build_llm(settings: Settings, diagnostics: RenderedTextDiagnostics | 
             extra_headers=settings.llm_fallback_extra_headers,
             diagnostics=diagnostics,
         )
-        stack.push_async_callback(fallback.aclose)
-        provider = FallbackLLMProvider(
-            primary, fallback, primary_name=settings.llm_provider, fallback_name=settings.llm_fallback_provider
-        )
-        stack.pop_all()
-        return provider
+    except Exception:
+        await primary.aclose()
+        raise
+    return FallbackLLMProvider(
+        primary, fallback, primary_name=settings.llm_provider, fallback_name=settings.llm_fallback_provider
+    )
 
 
 def hour_in_cron(hour: int, cron_hour: str) -> bool:
@@ -296,6 +295,20 @@ async def run(
                 )
                 with SQLiteStateStore(state_path) as state:
                     force_pub, silent = _briefing_delivery_policy(kind, now, settings, state, run_now=run_now)
+                    qw_creds = (
+                        (
+                            settings.qweather_project_id,
+                            settings.qweather_credential_id,
+                            settings.qweather_private_key,
+                            settings.qweather_jwt_lifetime_seconds,
+                            settings.qweather_base_url,
+                        )
+                        if settings.qweather_project_id
+                        and settings.qweather_credential_id
+                        and settings.qweather_private_key
+                        and settings.qweather_base_url
+                        else None
+                    )
                     service = BriefingService(
                         settings=settings,
                         location=loc,
@@ -313,11 +326,7 @@ async def run(
                             client,
                             loc,
                             configured_providers=settings.weather_providers,
-                            qweather_project_id=settings.qweather_project_id,
-                            qweather_credential_id=settings.qweather_credential_id,
-                            qweather_private_key=settings.qweather_private_key,
-                            qweather_jwt_lifetime_seconds=settings.qweather_jwt_lifetime_seconds,
-                            qweather_base_url=settings.qweather_base_url,
+                            qweather_credentials=qw_creds,
                             nea_api_key=settings.nea_api_key,
                             open_meteo_api_key=settings.open_meteo_api_key,
                             aqicn_api_token=settings.aqicn_api_token,

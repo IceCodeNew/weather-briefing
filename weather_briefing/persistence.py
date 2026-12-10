@@ -164,20 +164,13 @@ def _stored_warning(row: sqlite3.Row) -> WeatherWarning:
     decoded = _decode_json_dict(row["payload"], "Stored warning payload")
     if not _is_str_list(source_ids := decoded.get("source_ids")):
         _fail("Stored warning payload source_ids must be a list of strings")
-    fields = {
-        k: val if isinstance(val := decoded.get(k), str) else _fail(f"Stored warning payload {k} must be a string")
+    wid, title, status, detail = (
+        val if isinstance(val := decoded.get(k), str) else _fail(f"Stored warning payload {k} must be a string")
         for k in ("id", "title", "status", "detail")
-    }
-    if fields["id"] != row["id"]:
-        _fail("Stored warning payload id must match its row id")
-    return WeatherWarning(
-        fields["id"],
-        fields["title"],
-        fields["status"],
-        fields["detail"],
-        tuple(source_ids),
-        _parse_time(row["last_confirmed_at"]),
     )
+    if wid != row["id"]:
+        _fail("Stored warning payload id must match its row id")
+    return WeatherWarning(wid, title, status, detail, tuple(source_ids), _parse_time(row["last_confirmed_at"]))
 
 
 def _stored_surfaces(value: object) -> tuple[ServiceSurface, ...] | None:
@@ -235,31 +228,22 @@ class SQLiteStateStore(_SQLiteBase):
         self._conn.execute("PRAGMA foreign_keys = ON")
         initialize_state(self._conn)
 
-    def _commit_checked(self, cursor: sqlite3.Cursor, message: str) -> None:
-        if cursor.rowcount != 1:
+    def _commit_checked(self, sql: str, params: tuple[object, ...], message: str) -> None:
+        if self._conn.execute(sql, params).rowcount != 1:
             self._conn.rollback()
             raise RuntimeError(message)
         self._conn.commit()
 
     def _insert_articles(self, table: str, ts_col: str, articles: tuple[Article, ...], ts_str: str) -> None:
+        rows = [
+            (a.id, a.source_id, a.source_name, a.title, a.url, _ts(a.published_at), a.content, a.is_verbatim, ts_str)
+            for a in articles
+        ]
         self._conn.executemany(
             f"INSERT OR IGNORE INTO {table} "  # noqa: S608
             f"(id, source_id, source_name, title, url, published_at, content, is_verbatim, {ts_col}) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            [
-                (
-                    a.id,
-                    a.source_id,
-                    a.source_name,
-                    a.title,
-                    a.url,
-                    _ts(a.published_at),
-                    a.content,
-                    a.is_verbatim,
-                    ts_str,
-                )
-                for a in articles
-            ],
+            rows,
         )
 
     def commit_result(  # noqa: PLR0913
@@ -556,32 +540,25 @@ class SQLiteStateStore(_SQLiteBase):
         )
 
     def observe_service_status_message(self, source_id: str, message: ServiceStatusMessage) -> None:
+        m = message
         self._exec(
             "INSERT INTO service_status_message_state(source_id, incident_id, observed_revision_id, observed_title, "
             "observed_status, observed_body, observed_at) VALUES (?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT(source_id, incident_id) DO UPDATE SET observed_revision_id = excluded.observed_revision_id, "
             "observed_title = excluded.observed_title, observed_status = excluded.observed_status, "
             "observed_body = excluded.observed_body, observed_at = excluded.observed_at",
-            (
-                source_id,
-                message.incident_id,
-                message.revision_id,
-                message.title,
-                message.status,
-                message.body,
-                _ts(message.published_at),
-            ),
+            (source_id, m.incident_id, m.revision_id, m.title, m.status, m.body, _ts(m.published_at)),
         )
 
     def mark_service_status_message_decided(
         self, source_id: str, incident_id: str, revision_id: str, *, should_notify: bool
     ) -> None:
-        cur = self._conn.execute(
+        self._commit_checked(
             "UPDATE service_status_message_state SET decided_revision_id = ?, should_notify = ? "
             "WHERE source_id = ? AND incident_id = ? AND observed_revision_id = ?",
             (revision_id, int(should_notify), source_id, incident_id, revision_id),
+            "Service-status message changed before its decision was recorded",
         )
-        self._commit_checked(cur, "Service-status message changed before its decision was recorded")
 
     def service_status_delivered_publishers(self, source_id: str, incident_id: str, revision_id: str) -> frozenset[str]:
         rows = self._conn.execute(
@@ -603,23 +580,25 @@ class SQLiteStateStore(_SQLiteBase):
     def mark_service_status_message_handled(
         self, source_id: str, message: ServiceStatusMessage, handled_at: pendulum.DateTime
     ) -> None:
-        cur = self._conn.execute(
+        m = message
+        surfaces = _jdump([s.value for s in m.surfaces])
+        self._commit_checked(
             "UPDATE service_status_message_state SET handled_revision_id = ?, handled_title = ?, handled_status = ?, "
             "handled_body = ?, handled_surfaces = ?, handled_at = ? "
             "WHERE source_id = ? AND incident_id = ? AND observed_revision_id = ?",
             (
-                message.revision_id,
-                message.title,
-                message.status,
-                message.body,
-                _jdump([s.value for s in message.surfaces]),
+                m.revision_id,
+                m.title,
+                m.status,
+                m.body,
+                surfaces,
                 _ts(handled_at),
                 source_id,
-                message.incident_id,
-                message.revision_id,
+                m.incident_id,
+                m.revision_id,
             ),
+            "Service-status message changed before handling was recorded",
         )
-        self._commit_checked(cur, "Service-status message changed before handling was recorded")
 
 
 class SQLiteRuntimeDiagnostics(_SQLiteBase):
@@ -693,18 +672,16 @@ def runtime_diagnostics(path: Path) -> Generator[RenderedTextDiagnostics | None]
 def manage_rendered_text_diagnostics(path: Path, action: object, duration_seconds: object = None) -> None:
     if not isinstance(action, str) or action not in {"enable", "disable", "status"}:
         _fail(f"Unsupported rendered text diagnostics action: {action}")
-    validated_duration: int | None = None
     if action == "enable":
         if duration_seconds is None:
             _fail("Rendered text diagnostics require a duration")
-        if not isinstance(duration_seconds, int) or isinstance(duration_seconds, bool) or duration_seconds <= 0:
+        if type(duration_seconds) is not int or duration_seconds <= 0:
             _fail("Rendered text diagnostics duration must be a positive integer")
-        validated_duration = duration_seconds
     elif duration_seconds is not None:
         _fail("Rendered text diagnostics duration is only valid for enable")
     with SQLiteRuntimeDiagnostics(path) as diagnostics:
-        if validated_duration is not None:
-            expires = pendulum.now("UTC").add(seconds=validated_duration)
+        if action == "enable" and type(duration_seconds) is int:
+            expires = pendulum.now("UTC").add(seconds=duration_seconds)
             diagnostics.enable_rendered_text_logging(expires)
             msg = f"enabled until {expires.to_iso8601_string()}; rendered bodies require DEBUG logging"
         elif action == "disable":

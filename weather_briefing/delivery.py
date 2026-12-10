@@ -420,9 +420,7 @@ class DeliveryProvider:
     def briefing_fits(self, message: RenderedMessage, configured_limit: int | None = None) -> bool:
         if self.single_message_limit is None:
             return configured_limit is None or message.visible_length <= configured_limit
-        per_msg = (
-            self.single_message_limit if configured_limit is None else min(configured_limit, self.single_message_limit)
-        )
+        per_msg = self.single_message_limit if configured_limit is None else self.briefing_target(configured_limit)
         if message.title is None:
             return message.visible_length <= per_msg * self.briefing_max_messages
         body_limit = per_msg - len(message.title)
@@ -442,8 +440,7 @@ class DeliveryProvider:
 
     async def publish_briefing(self, message: RenderedMessage, *, silent: bool = False) -> None:
         if not self.briefing_fits(message):
-            msg = "Briefing exceeds the delivery limit"
-            raise DeliveryError(msg, reason="message-too-long")
+            _fail_delivery("Briefing exceeds the delivery limit", reason="message-too-long")
         await self._dispatch("briefing", message, single_message=self.briefing_max_messages == 1, silent=silent)
 
     async def publish_verbatim(self, article: Article, *, silent: bool = False) -> None:
@@ -474,8 +471,7 @@ def telegram_delivery(
 
     async def send(message: RenderedMessage, *, single_message: bool = False, silent: bool = False) -> None:
         if single_message and message.visible_length > TELEGRAM_MAX_MESSAGE_LENGTH:
-            msg = "Telegram single message exceeds the platform limit"
-            raise DeliveryError(msg, reason="message-too-long")
+            _fail_delivery("Telegram single message exceeds the platform limit", reason="message-too-long")
         chunks = (message.body,) if single_message else split_message(message.body, TELEGRAM_MAX_MESSAGE_LENGTH)
         _LOGGER.info(
             "Telegram delivery prepared: visible_characters=%d payload_characters=%d chunks=%d "
@@ -541,8 +537,7 @@ def bark_delivery(  # noqa: PLR0913
         title, title_len = message.title, len(message.title or "")
         body_limit = BARK_MAX_MESSAGE_LENGTH - title_len
         if body_limit <= 0 or (single_message and title_len + len(message.body) > BARK_MAX_MESSAGE_LENGTH):
-            msg = "Bark message exceeds the platform limit"
-            raise DeliveryError(msg, reason="message-too-long")
+            _fail_delivery("Bark message exceeds the platform limit", reason="message-too-long")
         chunks = (message.body,) if single_message else split_plain_message(message.body, body_limit)
         _LOGGER.info(
             "Bark delivery prepared: visible_characters=%d payload_characters=%d chunks=%d "

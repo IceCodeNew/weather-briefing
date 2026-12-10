@@ -235,6 +235,11 @@ def _safe_provider_error(exc: Exception) -> str:
     return f"HTTP {exc.response.status_code}" if isinstance(exc, httpx.HTTPStatusError) else type(exc).__name__
 
 
+def _log_optional_failure(provider: str, operation: str, exc: Exception) -> None:
+    reason = str(exc) if isinstance(exc, _RespError) else _safe_provider_error(exc)
+    _LOGGER.warning("Weather API optional call failed provider=%s operation=%s reason=%s", provider, operation, reason)
+
+
 def _float_value(value: object) -> float:
     if isinstance(value, bool) or not isinstance(value, str | int | float):
         msg = "value must be numeric"
@@ -317,17 +322,18 @@ def _om_daily_peaks(hourly: dict[str, object]) -> tuple[dict[str, object], dict[
     for i in range(min(len(times), len(aqi_s), len(pm25_aqi_s), len(pm25_s))):
         with suppress(TypeError, ValueError):
             rows.append((_float_value(aqi_s[i]), i, _float_value(pm25_aqi_s[i]), _float_value(pm25_s[i])))
-    aq: dict[str, object] = {}
-    if rows:
-        aqi, idx, pm25_aqi, pm25 = max(rows, key=lambda r: r[0])
-        aq = {"time": times[idx], "us_aqi": aqi, "us_aqi_pm2_5": pm25_aqi, "pm2_5": pm25}
+    aq = (
+        dict(zip(("us_aqi", "time", "us_aqi_pm2_5", "pm2_5"), (r[0], times[r[1]], r[2], r[3]), strict=True))
+        if rows and (r := max(rows, key=lambda x: x[0]))
+        else {}
+    )
     allergen: dict[str, object] = {}
     for key, _ in POLLEN_TYPES:
         if isinstance(vals := hourly.get(f"{key}_pollen"), list):
-            peaks: list[float] = []
-            for i in range(min(len(times), len(vals))):
+            peaks = []
+            for v in vals[: len(times)]:
                 with suppress(TypeError, ValueError):
-                    peaks.append(_float_value(vals[i]))
+                    peaks.append(_float_value(v))
             if peaks:
                 allergen[f"{key}_pollen"] = max(peaks)
     return aq, allergen
@@ -357,9 +363,7 @@ def _om_air_quality(
             "en",
         )
     except (KeyError, TypeError, ValueError) as exc:
-        _LOGGER.warning(
-            "Weather API optional call failed provider=open-meteo operation=air-quality reason=%s", type(exc).__name__
-        )
+        _log_optional_failure("open-meteo", "air-quality", exc)
         return None
 
 
@@ -469,19 +473,12 @@ class OpenMeteoProvider:
             )
             if not _is_str_dict(payload):
                 _resp_fail("air-quality response must be an object")
-            if forecast_date is None:
-                if not _is_str_dict(aq_vals := payload["current"]):
-                    _resp_fail("current air quality must be an object")
-                allergen_vals = aq_vals
-            else:
-                if not _is_str_dict(hourly := payload["hourly"]):
-                    _resp_fail("hourly air quality must be an object")
-                aq_vals, allergen_vals = _om_daily_peaks(hourly)
+            key = "current" if forecast_date is None else "hourly"
+            if not _is_str_dict(section := payload[key]):
+                _resp_fail(f"{key} air quality must be an object")
+            aq_vals, allergen_vals = (section, section) if forecast_date is None else _om_daily_peaks(section)
         except (httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
-            reason = str(exc) if isinstance(exc, _RespError) else _safe_provider_error(exc)
-            _LOGGER.warning(
-                "Weather API optional call failed provider=open-meteo operation=air-quality reason=%s", reason
-            )
+            _log_optional_failure("open-meteo", "air-quality", exc)
             return None, None
         time_kind = AirQualityTimeKind.FORECAST if forecast_date is not None else AirQualityTimeKind.OBSERVATION
         return _om_air_quality(aq_vals, payload, time_kind), _om_allergen(allergen_vals, payload)
@@ -614,7 +611,7 @@ class QWeatherProvider:
             _resp_fail(f"{label} response must be an object")
         return payload
 
-    async def fetch(  # noqa: C901
+    async def fetch(
         self, latitude: float, longitude: float, *, forecast_date: pendulum.Date | None = None
     ) -> WeatherContextSnapshot:
         operation, loc = "authentication", f"{longitude:.2f},{latitude:.2f}"
@@ -633,16 +630,13 @@ class QWeatherProvider:
             operation = "weather forecast parsing"
             if not isinstance(daily := weather_payload.get("daily", []), list):
                 _resp_fail("daily forecast must be an array")
-            forecast_index: int | None = None
-            if forecast_date is None:
-                selected = daily[:2]
-            else:
-                matches = [
-                    (i, d) for i, d in enumerate(daily) if isinstance(d, dict) and d.get("fxDate") == str(forecast_date)
-                ]
-                selected = [d for _, d in matches]
-                if matches:
-                    forecast_index = matches[0][0]
+            matches = (
+                [(i, d) for i, d in enumerate(daily) if isinstance(d, dict) and d.get("fxDate") == str(forecast_date)]
+                if forecast_date is not None
+                else []
+            )
+            selected = daily[:2] if forecast_date is None else [d for _, d in matches]
+            forecast_index = matches[0][0] if matches else None
             if not (weather_forecast := tuple(_qw_format_day(item, self._output_language) for item in selected)):
                 _fail(
                     "QWeather returned no daily forecast"
@@ -655,13 +649,18 @@ class QWeatherProvider:
             source_url = str(
                 weather_payload.get("fxLink") or indices_payload.get("fxLink") or "https://www.qweather.com/"
             )
-            update_time = weather_payload.get("updateTime")
-            if not isinstance(update_time, str) or not update_time.strip():
-                update_time = indices_payload.get("updateTime")
-            if not isinstance(update_time, str) or not update_time.strip():
+            update_time = next(
+                (
+                    v.strip()
+                    for v in (weather_payload.get("updateTime"), indices_payload.get("updateTime"))
+                    if isinstance(v, str) and v.strip()
+                ),
+                None,
+            )
+            if update_time is None:
                 _fail("QWeather response is missing a non-empty updateTime")
             observed_at = parse_datetime_with_default_timezone(
-                update_time.strip(), "Asia/Shanghai", context="QWeather update time"
+                update_time, "Asia/Shanghai", context="QWeather update time"
             )
         except WeatherContextError:
             raise
@@ -716,10 +715,7 @@ class QWeatherProvider:
             )
             return payload, advice, any(str(i.get("type")) == "7" for i in daily)
         except (httpx.HTTPError, _RespError, KeyError, TypeError, ValueError) as exc:
-            reason = str(exc) if isinstance(exc, _RespError) else _safe_provider_error(exc)
-            _LOGGER.warning(
-                "Weather API optional call failed provider=qweather operation=lifestyle-indices reason=%s", reason
-            )
+            _log_optional_failure("qweather", "lifestyle-indices", exc)
             return {}, (), False
 
     async def _fetch_air_quality(
@@ -752,10 +748,7 @@ class QWeatherProvider:
                 time_kind = AirQualityTimeKind.FORECAST
             return _qw_air_quality(payload, source_url, effective_at, time_kind, self._output_language)
         except (httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
-            _LOGGER.warning(
-                "Weather API optional call failed provider=qweather operation=air-quality reason=%s",
-                _safe_provider_error(exc),
-            )
+            _log_optional_failure("qweather", "air-quality", exc)
             return None
 
 
@@ -849,9 +842,11 @@ class JMAJapanForecastProvider:
                 _fail("JMA forecast contains no time series")
             lines: list[str] = []
             for series in time_series[:2]:
-                if not isinstance(series, dict) or (idx := _jma_index(series, forecast_date)) is None:
-                    continue
-                if not isinstance(areas := series.get("areas"), list):
+                if (
+                    not isinstance(series, dict)
+                    or (idx := _jma_index(series, forecast_date)) is None
+                    or not isinstance(areas := series.get("areas"), list)
+                ):
                     continue
                 for area in areas:
                     if not isinstance(area, dict):
@@ -860,8 +855,12 @@ class JMAJapanForecastProvider:
                     raw_name = meta.get("name") if isinstance(meta, dict) else None
                     name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else "日本"
                     for field, label in (("weathers", f"{name}: "), ("winds", f"{name}の風: ")):
-                        vals = area.get(field)
-                        if isinstance(vals, list) and idx < len(vals) and isinstance(vals[idx], str) and vals[idx]:
+                        if (
+                            isinstance(vals := area.get(field), list)
+                            and idx < len(vals)
+                            and isinstance(vals[idx], str)
+                            and vals[idx]
+                        ):
                             lines.append(f"{label}{vals[idx]}")
             if not lines:
                 _fail(f"JMA forecast contains no usable entries{f' for {forecast_date}' if forecast_date else ''}")
@@ -1024,11 +1023,12 @@ async def _call_logged(
     try:
         snapshot = await provider.fetch(latitude, longitude, forecast_date=forecast_date)
     except UnsupportedForecastDateError:
+        ms = round((time.monotonic() - started) * 1000)
         with suppress(Exception):
             _LOGGER.info(
                 "Weather API call skipped provider=%s duration_ms=%d forecast_date=%s reason=unsupported-forecast-date",
                 name,
-                round((time.monotonic() - started) * 1000),
+                ms,
                 forecast_date,
             )
         raise
@@ -1096,11 +1096,7 @@ def weather_context_provider(  # noqa: C901, PLR0913
     location: ResolvedLocation,
     *,
     configured_providers: tuple[str, ...] | None = None,
-    qweather_project_id: str | None = None,
-    qweather_credential_id: str | None = None,
-    qweather_private_key: str | None = None,
-    qweather_jwt_lifetime_seconds: int = 900,
-    qweather_base_url: str | None = None,
+    qweather_credentials: tuple[str, str, str, int, str] | None = None,
     nea_api_key: str | None = None,
     open_meteo_api_key: str | None = None,
     aqicn_api_token: str | None = None,
@@ -1127,18 +1123,17 @@ def weather_context_provider(  # noqa: C901, PLR0913
     ]
     if not main_names:
         main_names, supp_names = supp_names, []
-    qw_ready = all((qweather_project_id, qweather_credential_id, qweather_private_key, qweather_base_url))
 
     def build(n: str) -> WeatherContextProvider:
         if n == WeatherProviderName.QWEATHER:
+            if qweather_credentials is None:
+                _val_fail("Explicit QWeather provider is missing JWT configuration")
+            proj, cred, key, ttl, base = qweather_credentials
             auth = QWeatherJWTAuthenticator(
-                project_id=qweather_project_id or "",
-                credential_id=qweather_credential_id or "",
-                private_key_base64=qweather_private_key or "",
-                lifetime_seconds=qweather_jwt_lifetime_seconds,
+                project_id=proj, credential_id=cred, private_key_base64=key, lifetime_seconds=ttl
             )
             return QWeatherProvider(
-                client, authenticator=auth, base_url=qweather_base_url or "", output_language=location.summary_language
+                client, authenticator=auth, base_url=base, output_language=location.summary_language
             )
         if n == WeatherProviderName.OPEN_METEO:
             return OpenMeteoProvider(client, api_key=open_meteo_api_key)
@@ -1152,9 +1147,7 @@ def weather_context_provider(  # noqa: C901, PLR0913
 
     main_pairs: list[tuple[str, WeatherContextProvider]] = []
     for name in main_names:
-        if name == WeatherProviderName.QWEATHER and not qw_ready:
-            if configured_providers is not None:
-                _val_fail("Explicit QWeather provider is missing JWT configuration")
+        if name == WeatherProviderName.QWEATHER and qweather_credentials is None and configured_providers is None:
             continue
         main_pairs.append((name, build(name)))
     if not main_pairs:

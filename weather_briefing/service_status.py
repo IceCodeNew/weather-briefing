@@ -262,15 +262,13 @@ class ServiceStatusMonitor:
         self._language = language
 
     async def run(self, now: pendulum.DateTime) -> int:
-        results = await asyncio.gather(*(p.fetch() for p in self._providers), return_exceptions=True)
         snapshots: list[ServiceStatusSnapshot] = []
         pending_cancel: BaseException | None = None
-        for res in results:
-            if isinstance(res, BaseException):
-                if not isinstance(res, Exception):
-                    pending_cancel = pending_cancel or res
-                else:
-                    _LOGGER.warning("Service-status provider failed: %s", res)
+        for res in await asyncio.gather(*(p.fetch() for p in self._providers), return_exceptions=True):
+            if isinstance(res, Exception):
+                _LOGGER.warning("Service-status provider failed: %s", res)
+            elif isinstance(res, BaseException):
+                pending_cancel = pending_cancel or res
             else:
                 snapshots.append(res)
         if pending_cancel is not None:

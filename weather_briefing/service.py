@@ -42,24 +42,21 @@ async def _collect_rss_articles(
 ) -> tuple[Article, ...]:
     _LOGGER.debug("Fetching %d RSS feed(s)", len(feeds))
     results = await asyncio.gather(*(source.fetch(cfg) for cfg in feeds), return_exceptions=True)
-    fetched: list[tuple[Article, ...]] = []
+    articles: list[Article] = []
     pending_cancel: BaseException | None = None
     for result, cfg in zip(results, feeds, strict=True):
-        if isinstance(result, BaseException):
-            if not isinstance(result, Exception):
-                pending_cancel = pending_cancel or result
-                continue
+        if isinstance(result, Exception):
             _LOGGER.warning("RSS source %s failed: %s", cfg.id, result)
-            fetched.append(())
             state.record_rss_check(cfg.id, now, failed=True)
+        elif isinstance(result, BaseException):
+            pending_cancel = pending_cancel or result
         else:
-            fetched.append(result)
+            articles.extend(result)
             state.record_rss_check(cfg.id, now, max((a.published_at for a in result), default=None))
     if pending_cancel is not None:
         raise pending_cancel
-    articles = tuple(a for group in fetched for a in group)
-    _LOGGER.info("Fetched %d article(s) from %d feed(s)", len(articles), len(fetched))
-    return articles
+    _LOGGER.info("Fetched %d article(s) from %d feed(s)", len(articles), len(feeds))
+    return tuple(articles)
 
 
 async def _collect_weather_documents(
@@ -250,21 +247,18 @@ class BriefingService:
         )
         briefing_limit = self._delivery.briefing_limit(self._settings.briefing_max_characters)
         recent_briefings = self._state.recent_briefings(now, self._settings.history_hours)
+        location_scope: dict[str, str] = {"full_name": self._location.name}
+        if self._location.administrative_area:
+            location_scope["administrative_area"] = self._location.administrative_area
+        if self._location.country_code:
+            location_scope["country_code"] = self._location.country_code
         payload: dict[str, object] = {
             "mode": kind,
             "output_language": self._location.summary_language,
             "now": now.isoformat(),
             "forecast_date": str(forecast_date or today.date()),
             "region": self._location.name,
-            "location_scope": {
-                "full_name": self._location.name,
-                **(
-                    {"administrative_area": self._location.administrative_area}
-                    if self._location.administrative_area
-                    else {}
-                ),
-                **({"country_code": self._location.country_code} if self._location.country_code else {}),
-            },
+            "location_scope": location_scope,
             "new_articles": [_article_dict(a) for a in new_articles],
             "deferred_articles": [_article_dict(a) for a in deferred],
             "historical_articles": [_article_dict(a) for a in hist_articles if kind == "forecast" or a.is_verbatim],
@@ -343,17 +337,14 @@ class BriefingService:
         else:
             prev = next((b for b in reversed(recent_briefings) if b.kind == "briefing"), None)
             prev_briefing = (
-                prev.notification_payload
-                if prev is not None and prev.notification_payload is not None
-                else (
-                    {
-                        "mode": prev.kind,
-                        "published_at": prev.published_at.in_timezone(self._settings.timezone).isoformat(),
-                        "body": prev.body,
-                    }
-                    if prev is not None
-                    else None
-                )
+                None
+                if prev is None
+                else prev.notification_payload
+                or {
+                    "mode": prev.kind,
+                    "published_at": prev.published_at.in_timezone(self._settings.timezone).isoformat(),
+                    "body": prev.body,
+                }
             )
             should_notify = await self._llm.decide_notification(
                 WEATHER_NOTIFICATION_PROMPT,
@@ -439,6 +430,13 @@ class BriefingService:
         msg = "LLM output validation failed after configured attempts"
         raise LLMError(msg) from last_error
 
+    async def _try_alert(self, title: str, body: str, on_sent: Callable[[], None], label: str) -> None:
+        try:
+            await self._ops_delivery.publish_alert(title, body)
+            on_sent()
+        except Exception:
+            _LOGGER.exception("Failed to publish or record %s", label)
+
     async def _check_rss_health(self, feeds: tuple[FeedConfig, ...], now: pendulum.DateTime) -> None:
         feed_ids = tuple(cfg.id for cfg in feeds)
         if failed := self._state.rss_sources_requiring_failure_alert(feed_ids, self._settings.rss_failure_threshold):
@@ -447,6 +445,7 @@ class BriefingService:
                 f"The following RSS sources failed for at least {self._settings.rss_failure_threshold} "
                 f"consecutive scheduled runs: {', '.join(failed)}",
                 lambda: self._state.mark_rss_alerted("failure", tuple(failed), now),
+                "RSS health alert",
             )
         if stale := self._state.stale_sources_requiring_alert(feed_ids, now, self._settings.rss_stale_hours):
             _LOGGER.warning("Stale RSS source(s): %s", ", ".join(stale))
@@ -455,14 +454,8 @@ class BriefingService:
                 f"The following sources have no new articles within the configured "
                 f"{self._settings.rss_stale_hours}-hour threshold: {', '.join(stale)}",
                 lambda: self._state.mark_rss_alerted("stale", tuple(stale), now),
+                "RSS health alert",
             )
-
-    async def _try_alert(self, title: str, body: str, on_sent: Callable[[], None]) -> None:
-        try:
-            await self._ops_delivery.publish_alert(title, body)
-            on_sent()
-        except Exception:
-            _LOGGER.exception("Failed to publish or record RSS health alert")
 
     async def _deliver_pending_verbatim(self) -> None:
         for delivery in self._state.pending_verbatim_deliveries():
@@ -480,24 +473,27 @@ class BriefingService:
     ) -> None:
         fingerprints = context_budget_fingerprints(overflows)
         try:
-            if not (source_ids := self._state.context_budget_sources_requiring_alert(fingerprints)):
-                return
-            alerted = set(source_ids)
-            details = [
-                f"{label}: " + ", ".join(f"{o.source_id} ({o.role})" for o in matched)
-                for reason, label in (
-                    ("document_limit", f"document limit ({self._settings.llm_history_max_documents})"),
-                    (
-                        "character_limit",
-                        f"character limit ({self._settings.llm_history_max_characters}) after deterministic compaction",
-                    ),
-                )
-                if (matched := [o for o in overflows if o.source_id in alerted and o.reason == reason])
-            ]
-            await self._ops_delivery.publish_alert(
-                "Weather history exceeds configured input limits",
-                "Mandatory weather history was omitted by the configured " + "; ".join(details) + ".",
-            )
-            self._state.mark_context_budget_alerted({sid: fingerprints[sid] for sid in source_ids}, now)
+            source_ids = self._state.context_budget_sources_requiring_alert(fingerprints)
         except Exception:
             _LOGGER.exception("Failed to publish or record context budget alert")
+            return
+        if not source_ids:
+            return
+        alerted = set(source_ids)
+        details = [
+            f"{label}: " + ", ".join(f"{o.source_id} ({o.role})" for o in matched)
+            for reason, label in (
+                ("document_limit", f"document limit ({self._settings.llm_history_max_documents})"),
+                (
+                    "character_limit",
+                    f"character limit ({self._settings.llm_history_max_characters}) after deterministic compaction",
+                ),
+            )
+            if (matched := [o for o in overflows if o.source_id in alerted and o.reason == reason])
+        ]
+        await self._try_alert(
+            "Weather history exceeds configured input limits",
+            "Mandatory weather history was omitted by the configured " + "; ".join(details) + ".",
+            lambda: self._state.mark_context_budget_alerted({sid: fingerprints[sid] for sid in source_ids}, now),
+            "context budget alert",
+        )
