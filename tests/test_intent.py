@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import sqlite3
+from contextlib import closing
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
@@ -268,7 +269,7 @@ async def test_intent_daily_forecast_with_rss_allergen_and_verbatim_forwarding(
     assert "Empty Notice" not in output
 
     # Empty-after-cleaning verbatim article must not be marked processed.
-    with sqlite3.connect(tmp_path / "state" / "weather.sqlite3") as conn:
+    with closing(sqlite3.connect(tmp_path / "state" / "weather.sqlite3")) as conn:
         titles = {row[0] for row in conn.execute("SELECT title FROM articles").fetchall()}
     assert "Official Bulletin: Heat Advisory" in titles
     assert "Official Bulletin: Empty Notice" not in titles
@@ -347,6 +348,7 @@ async def test_intent_briefing_gating_silent_final_window_and_manual_run_now(
 
     def handle_llm(kwargs: dict[str, object], _call: int) -> dict[str, object]:
         messages = kwargs["messages"]
+        assert isinstance(messages, list)
         user_content = str(messages[-1]["content"])
         if "should_notify" in user_content:
             return {"should_notify": False}
@@ -623,7 +625,7 @@ async def test_intent_warning_persistence_and_unknown_resolved_id_tolerance(
     await cli.run("forecast", enforce_window=False, at="2026-06-15T08:00:00+08:00", run_now=True)
     await cli.run("briefing", enforce_window=False, at="2026-06-15T10:00:00+08:00", run_now=True)
 
-    with sqlite3.connect(tmp_path / "state" / "weather.sqlite3") as conn:
+    with closing(sqlite3.connect(tmp_path / "state" / "weather.sqlite3")) as conn:
         warning_ids = [row[0] for row in conn.execute("SELECT id FROM warnings").fetchall()]
     assert warning_ids == ["warn-storm-1"]
 
@@ -679,7 +681,9 @@ async def test_intent_service_status_baseline_gating_translation_and_partial_ret
         pytest.fail(f"Unexpected HTTP request: {url}")
 
     def handle_llm(kwargs: dict[str, object], _call: int) -> dict[str, object]:
-        user_msg = str(kwargs["messages"][-1]["content"])
+        messages = kwargs["messages"]
+        assert isinstance(messages, list)
+        user_msg = str(messages[-1]["content"])
         if "should_notify" in user_msg:
             return {"should_notify": True}
         return {"title": "API 错误上升", "body": "正在调查错误率上升。"}

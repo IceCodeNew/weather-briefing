@@ -2,7 +2,7 @@ from any_llm import AnyLLM
 from any_llm.providers.openai.base import BaseOpenAIProvider
 
 from tests.any_llm_helpers import loadable_any_llm_providers
-from weather_briefing.data.any_llm_compatibility import (
+from weather_briefing.llm import (
     UNSUPPORTED_DEFAULT_HEADER_PROVIDERS,
     UNSUPPORTED_JSON_OBJECT_PROVIDERS,
 )
