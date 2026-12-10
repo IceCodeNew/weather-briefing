@@ -88,17 +88,14 @@ def bark_delivery(  # noqa: PLR0913
     if not group:
         _fail("Bark group must not be empty")
     url = f"{base_url.rstrip('/')}/push"
-    cipher = (
-        AESGCM(
+    cipher = None
+    if encryption_key is not None and encryption_iv is not None:
+        validate_bark_ascii(encryption_iv, "Bark GCM IV", {12}, "must contain exactly 12 ASCII characters")
+        cipher = AESGCM(
             validate_bark_ascii(
                 encryption_key, "Bark encryption key", {16, 24, 32}, "must contain 16, 24, or 32 ASCII characters"
             )
         )
-        if encryption_key
-        and encryption_iv
-        and validate_bark_ascii(encryption_iv, "Bark GCM IV", {12}, "must contain exactly 12 ASCII characters")
-        else None
-    )
 
     async def send(message: RenderedMessage, *, single_message: bool = False, silent: bool = False) -> None:
         title, title_len = message.title, len(message.title or "")
