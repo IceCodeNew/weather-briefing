@@ -246,6 +246,7 @@ class QWeatherProvider:
     async def _fetch_indices(
         self, loc: str, headers: dict[str, str], forecast_date: pendulum.Date | None, forecast_index: int | None
     ) -> tuple[dict[str, object], tuple[str, ...], bool]:
+        metadata: dict[str, object] = {}
         try:
             payload = await self._get_json(
                 f"/v7/indices/{'3d' if forecast_index else '1d'}",
@@ -256,6 +257,7 @@ class QWeatherProvider:
             )
             if payload.get("code") != "200":
                 _resp_fail(f"non-success indices status code={_status(payload.get('code'))}")
+            metadata = payload
             if not isinstance(raw := payload.get("daily", []), list):
                 _resp_fail("daily indices must be an array")
             daily = tuple(
@@ -278,7 +280,7 @@ class QWeatherProvider:
             return payload, advice, any(str(i.get("type")) == "7" for i in daily)
         except (httpx.HTTPError, _RespError, KeyError, TypeError, ValueError) as exc:
             _log_optional_failure("qweather", "lifestyle-indices", exc)
-            return {}, (), False
+            return metadata, (), False
 
     async def _fetch_air_quality(
         self, latitude: float, longitude: float, headers: dict[str, str], source_url: str, forecast_index: int | None
