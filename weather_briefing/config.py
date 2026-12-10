@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import math
 import os
 import re
 from dataclasses import dataclass
@@ -210,8 +209,12 @@ def _opt_str(item: dict[str, Any], field: str, ip: str) -> str | None:
     return None if item.get(field) is None else _req_str(item, field, ip)
 
 
-def _valid_coord(value: object, lo: float, hi: float) -> bool:
-    return not isinstance(value, bool) and isinstance(value, int | float) and math.isfinite(value) and lo <= value <= hi
+def _coordinate(value: object, limit: int, field: str, loc_id: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        _fail(f"Location {loc_id} coordinates must be numbers")
+    if not -limit <= value <= limit:
+        _fail(f"Location {loc_id} {field} is out of range")
+    return float(value)
 
 
 def load_locations(path: Path) -> tuple[LocationSpec, ...]:  # noqa: C901
@@ -229,15 +232,8 @@ def load_locations(path: Path) -> tuple[LocationSpec, ...]:  # noqa: C901
         lat_raw, lon_raw = item.get("latitude"), item.get("longitude")
         if (lat_raw is None) != (lon_raw is None):
             _fail(f"Location {loc_id} must provide both latitude and longitude or neither")
-        try:
-            lat = float(lat_raw) if lat_raw is not None else None
-            lon = float(lon_raw) if lon_raw is not None else None
-        except (TypeError, ValueError) as exc:
-            _fail(f"Location {loc_id} coordinates must be numbers", exc)
-        if lat is not None and not -90 <= lat <= 90:  # noqa: PLR2004
-            _fail(f"Location {loc_id} latitude is out of range")
-        if lon is not None and not -180 <= lon <= 180:  # noqa: PLR2004
-            _fail(f"Location {loc_id} longitude is out of range")
+        lat = _coordinate(lat_raw, 90, "latitude", loc_id) if lat_raw is not None else None
+        lon = _coordinate(lon_raw, 180, "longitude", loc_id) if lon_raw is not None else None
         if name is None and lat is None:
             _fail(f"Location {loc_id} must provide a name or coordinates")
         lang_raw, jma_raw = item.get("language", "en"), item.get("jma_office_code")
@@ -272,11 +268,8 @@ def backfill_location_fields(  # noqa: C901, PLR0912
                 else _fail(f"Resolved name for location {loc.id} is invalid")
             )
         if loc.latitude is None and loc.longitude is None:
-            if not _valid_coord(res.latitude, -90, 90):
-                _fail(f"Resolved latitude for location {loc.id} is invalid")
-            if not _valid_coord(res.longitude, -180, 180):
-                _fail(f"Resolved longitude for location {loc.id} is invalid")
-            fields["latitude"], fields["longitude"] = res.latitude, res.longitude
+            fields["latitude"] = _coordinate(res.latitude, 90, "latitude", loc.id)
+            fields["longitude"] = _coordinate(res.longitude, 180, "longitude", loc.id)
         if fields:
             updates[loc.id] = fields
     if not updates:

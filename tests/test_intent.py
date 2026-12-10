@@ -1196,3 +1196,25 @@ def test_failed_weather_request_keeps_credentials_out_of_cli_logs(
     logs = capsys.readouterr().err
     assert "Open-Meteo weather forecast failed: HTTP 503" in logs
     assert "test-weather-key" not in logs
+
+
+@pytest.mark.parametrize(
+    "latitude,longitude", [(True, 2), (1, "2"), (10**400, 2)], ids=["boolean", "numeric-string", "out-of-range"]
+)
+def test_invalid_coordinates_stop_the_cli_before_a_forecast(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    latitude: object,
+    longitude: object,
+) -> None:
+    _base_env(monkeypatch, tmp_path)
+    _write_json(tmp_path / "locations.json", [{"id": "test", "latitude": latitude, "longitude": longitude}])
+    monkeypatch.setattr(
+        "sys.argv", ["weather-briefing", "run", "forecast", "--enforce-window", "--at", "2026-06-15T22:00:00+08:00"]
+    )
+    monkeypatch.setattr(logging.getLogger("weather_briefing"), "handlers", [])
+    with pytest.raises(SystemExit) as error:
+        cli.main()
+    assert error.value.code == 1
+    assert "ConfigurationError" in capsys.readouterr().err
