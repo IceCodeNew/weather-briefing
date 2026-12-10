@@ -80,12 +80,14 @@ def _env_int(name: str, default: int, *, min_value: int | None = None, max_value
         value = int(_env(name, str(default)))
     except ValueError as exc:
         _fail(f"{name} must be an integer", exc)
-    if min_value == 1 and max_value is None and value <= 0:
+    if min_value == 1 and value <= 0:
         _fail(f"{name} must be greater than zero")
     if min_value is not None and max_value is not None and not min_value <= value <= max_value:
-        if min_value == 1:
-            _fail(f"{name} must be greater than zero" if value <= 0 else f"{name} cannot exceed {max_value}")
-        _fail(f"{name} must be between {min_value} and {max_value}")
+        _fail(
+            f"{name} cannot exceed {max_value}"
+            if min_value == 1
+            else f"{name} must be between {min_value} and {max_value}"
+        )
     return value
 
 
@@ -109,8 +111,7 @@ def _env_bool(name: str, *, default: bool) -> bool:
 
 
 def _env_cron(name: str, default: str, *, hour_only: bool) -> str:
-    value = _env(name, default)
-    if not value:
+    if not (value := _env(name, default)):
         _fail(f"{name} must not be empty")
     try:
         CronTrigger(hour=value) if hour_only else CronTrigger.from_crontab(value)
@@ -121,8 +122,7 @@ def _env_cron(name: str, default: str, *, hour_only: bool) -> str:
 
 
 def _env_path(name: str, default: str) -> Path:
-    value = _env(name, default)
-    if not value:
+    if not (value := _env(name, default)):
         _fail(f"{name} must not be empty")
     return Path(value)
 
@@ -138,29 +138,25 @@ def _env_csv(  # noqa: PLR0913
     *,
     label: str,
     allow_empty: bool = False,
-    reject_blank_entries: bool = True,
-    reject_duplicates: bool = True,
+    reject_blank: bool = True,
+    reject_dups: bool = True,
 ) -> tuple[str, ...]:
     if not raw:
-        if allow_empty:
-            return ()
-        _fail(f"{name} cannot be empty")
-    items = tuple(part.strip() for part in raw.split(",") if reject_blank_entries or part.strip())
+        return () if allow_empty else _fail(f"{name} cannot be empty")
+    items = tuple(p.strip() for p in raw.split(",") if reject_blank or p.strip())
     if not items or not any(items):
         _fail(f"{name} cannot be empty")
-    if reject_blank_entries and any(not item for item in items):
+    if reject_blank and any(not item for item in items):
         _fail(f"{name} cannot contain empty entries")
-    unsupported = sorted(set(items) - allowed)
-    if unsupported:
+    if unsupported := sorted(set(items) - allowed):
         _fail(f"{name} contains unsupported {label}: {', '.join(unsupported)}")
-    if reject_duplicates and len(items) != len(set(items)):
+    if reject_dups and len(items) != len(set(items)):
         _fail(f"{name} cannot contain duplicates")
     return items
 
 
 def headers_from_env(name: str) -> Mapping[str, str]:
-    configured = _opt_env(name)
-    if not configured:
+    if not (configured := _opt_env(name)):
         return MappingProxyType({})
     try:
         payload = json.loads(configured, object_pairs_hook=_JSONObject)
@@ -173,8 +169,7 @@ def headers_from_env(name: str) -> Mapping[str, str]:
     for header_name, header_value in payload:
         if _HEADER_NAME.fullmatch(header_name) is None:
             _fail(f"{name} contains an invalid HTTP header name")
-        lowered = header_name.casefold()
-        if lowered in seen:
+        if (lowered := header_name.casefold()) in seen:
             _fail(f"{name} contains duplicate HTTP header names")
         seen.add(lowered)
         if not isinstance(header_value, str):
@@ -201,9 +196,7 @@ def weather_providers_for(location: ResolvedLocation, configured: tuple[str, ...
         _validate_weather_order(configured)
         if location.country_code != "SG" and WeatherProviderName.NEA_SINGAPORE in configured:
             available = tuple(p for p in configured if p != WeatherProviderName.NEA_SINGAPORE)
-            if not available:
-                _fail("nea-sg is only available for locations identified as Singapore")
-            return available
+            return available or _fail("nea-sg is only available for locations identified as Singapore")
         return configured
     if location.is_mainland_china:
         region = "mainland_china"
@@ -233,10 +226,9 @@ def _json_file(path: Path) -> list[dict[str, Any]]:
     if not path.exists():
         return []
     try:
-        text = path.read_text(encoding="utf-8")
+        return _json_array(path, path.read_text(encoding="utf-8"))
     except OSError as exc:
         _fail(f"{path} must be readable", exc)
-    return _json_array(path, text)
 
 
 def _str_field(item: dict[str, Any], field: str, item_path: str, *, required: bool) -> str | None:
@@ -253,16 +245,15 @@ def _valid_coord(value: object, lo: float, hi: float) -> bool:
 
 
 def load_locations(path: Path) -> tuple[LocationSpec, ...]:  # noqa: C901, PLR0912
-    items = _json_file(path)
-    if not items:
+    if not (items := _json_file(path)):
         _fail(f"Configure at least one location in {path}")
     locations: list[LocationSpec] = []
     seen_ids: set[str] = set()
     for idx, item in enumerate(items):
-        item_path = f"{path}[{idx}]"
-        loc_id = _str_field(item, "id", item_path, required=True)
+        ip = f"{path}[{idx}]"
+        loc_id = _str_field(item, "id", ip, required=True)
         assert loc_id is not None  # noqa: S101
-        name = _str_field(item, "name", item_path, required=False)
+        name = _str_field(item, "name", ip, required=False)
         if not loc_id.replace("-", "").replace("_", "").isalnum():
             _fail("Location id must use letters, numbers, '-' or '_'")
         if loc_id in seen_ids:
@@ -281,20 +272,18 @@ def load_locations(path: Path) -> tuple[LocationSpec, ...]:  # noqa: C901, PLR09
             _fail(f"Location {loc_id} longitude is out of range")
         if name is None and lat is None:
             _fail(f"Location {loc_id} must provide a name or coordinates")
-        lang_raw = item.get("language", "en")
-        if not isinstance(lang_raw, str):
-            _fail(f"{item_path}.language must be a basic BCP 47-like language tag")
+        if not isinstance(lang_raw := item.get("language", "en"), str):
+            _fail(f"{ip}.language must be a basic BCP 47-like language tag")
         try:
             lang = normalize_language_tag(lang_raw)
         except ValueError as exc:
-            _fail(f"{item_path}.language must be a basic BCP 47-like language tag", exc)
-        jma_raw = item.get("jma_office_code")
-        if jma_raw is not None and not isinstance(jma_raw, str):
-            _fail(f"{item_path}.jma_office_code must be a six-digit JMA office code")
+            _fail(f"{ip}.language must be a basic BCP 47-like language tag", exc)
+        if (jma_raw := item.get("jma_office_code")) is not None and not isinstance(jma_raw, str):
+            _fail(f"{ip}.jma_office_code must be a six-digit JMA office code")
         try:
             jma_code = normalize_jma_office_code(jma_raw)
         except ValueError as exc:
-            _fail(f"{item_path}.jma_office_code must be a six-digit JMA office code", exc)
+            _fail(f"{ip}.jma_office_code must be a six-digit JMA office code", exc)
         locations.append(LocationSpec(loc_id, name, lat, lon, summary_language=lang, jma_office_code=jma_code))
         seen_ids.add(loc_id)
     return tuple(locations)
@@ -308,8 +297,7 @@ def backfill_location_fields(  # noqa: C901, PLR0912
     by_id = {loc.id: loc for loc in resolved if not loc.precision_reduced}
     updates: dict[str, dict[str, str | float]] = {}
     for loc in configured:
-        res = by_id.get(loc.id)
-        if res is None:
+        if (res := by_id.get(loc.id)) is None:
             continue
         fields: dict[str, str | float] = {}
         if loc.name is None:
@@ -332,8 +320,7 @@ def backfill_location_fields(  # noqa: C901, PLR0912
             items = _json_array(path, fh.read())
             changed = False
             for item in items:
-                loc_id = item.get("id")
-                if not isinstance(loc_id, str) or loc_id not in updates:
+                if not isinstance(loc_id := item.get("id"), str) or loc_id not in updates:
                     continue
                 fields = updates[loc_id]
                 if "name" in fields and item.get("name") is None:
@@ -362,8 +349,7 @@ def _str_array(
     field: str,
     validator: Callable[[str], object] | None = None,
 ) -> tuple[str, ...]:
-    value = item.get(field)
-    if value is None:
+    if (value := item.get(field)) is None:
         return ()
     if not isinstance(value, list):
         _fail(f"RSS source {source_id} field {field} must be a JSON array")
@@ -427,8 +413,7 @@ def _validate_bark_ascii(name: str, value: str | None, lengths: set[int], length
 
 
 def _parse_bark_settings() -> tuple[str, str, str, str | None, str | None]:
-    device_key = _opt_env("BARK_DEVICE_KEY")
-    if device_key is None:
+    if (device_key := _opt_env("BARK_DEVICE_KEY")) is None:
         _fail("Missing required environment variable: BARK_DEVICE_KEY")
     enc_key, enc_iv = _opt_env("BARK_ENCRYPTION_KEY"), _opt_env("BARK_ENCRYPTION_IV")
     _validate_bark_ascii("BARK_ENCRYPTION_KEY", enc_key, {16, 24, 32}, "must contain 16, 24, or 32 ASCII characters")
@@ -451,8 +436,7 @@ def _parse_bark_settings() -> tuple[str, str, str, str | None, str | None]:
         or parsed.fragment
     ):
         _fail("BARK_BASE_URL must be an absolute HTTP(S) URL without credentials or parameters")
-    group = _env("BARK_GROUP", "weather-briefing")
-    if not group:
+    if not (group := _env("BARK_GROUP", "weather-briefing")):
         _fail("BARK_GROUP must not be empty")
     return device_key, base_url, group, enc_key, enc_iv
 
@@ -558,16 +542,13 @@ class Settings:
             if bark_selected
             else _env_int("BRIEFING_MAX_CHARACTERS", 3500, min_value=1)
         )
-        llm_provider = _env("LLM_PROVIDER", "deepseek")
-        llm_headers = headers_from_env("LLM_EXTRA_HEADERS")
+        llm_provider, llm_headers = _env("LLM_PROVIDER", "deepseek"), headers_from_env("LLM_EXTRA_HEADERS")
         _validate_llm_provider("LLM_PROVIDER", llm_provider, "LLM_EXTRA_HEADERS", llm_headers)
-        llm_model = _env("LLM_MODEL")
+        llm_model = _env("LLM_MODEL") or (_env("DEEPSEEK_MODEL") if llm_provider == "deepseek" else "")
         api_key = _opt_env("DEEPSEEK_API_KEY") if llm_provider == "deepseek" else None
-        if llm_provider == "deepseek":
-            llm_model = llm_model or _env("DEEPSEEK_MODEL")
-            llm_base_url = _opt_env("DEEPSEEK_API_BASE") or _opt_env("DEEPSEEK_BASE_URL")
-        else:
-            llm_base_url = None
+        llm_base_url = (
+            (_opt_env("DEEPSEEK_API_BASE") or _opt_env("DEEPSEEK_BASE_URL")) if llm_provider == "deepseek" else None
+        )
         if not llm_model:
             _fail("Missing required environment variable: LLM_MODEL")
         fb_provider, fb_model = _opt_env("LLM_FALLBACK_PROVIDER"), _opt_env("LLM_FALLBACK_MODEL")
@@ -579,19 +560,13 @@ class Settings:
         if fb_provider is not None:
             _validate_llm_provider("LLM_FALLBACK_PROVIDER", fb_provider, "LLM_FALLBACK_EXTRA_HEADERS", fb_headers)
         locations = load_locations(locations_path) if weather_enabled else ()
-        unknown_locs = {lid for feed in feeds for lid in feed.location_ids} - {loc.id for loc in locations}
-        if unknown_locs:
+        if unknown_locs := {lid for feed in feeds for lid in feed.location_ids} - {loc.id for loc in locations}:
             _fail("RSS sources reference unknown location ids: " + ", ".join(sorted(unknown_locs)))
-        if bark_selected or (status_providers and PublisherName.BARK in status_pubs):
-            bark_key, bark_url, bark_group, bark_enc_key, bark_enc_iv = _parse_bark_settings()
-        else:
-            bark_key, bark_url, bark_group, bark_enc_key, bark_enc_iv = (
-                None,
-                BARK_BASE_URL,
-                "weather-briefing",
-                None,
-                None,
-            )
+        bark_key, bark_url, bark_group, bark_enc_key, bark_enc_iv = (
+            _parse_bark_settings()
+            if bark_selected or (status_providers and PublisherName.BARK in status_pubs)
+            else (None, BARK_BASE_URL, "weather-briefing", None, None)
+        )
         raw_wp = clean_env(os.getenv("WEATHER_PROVIDERS"))
         weather_provs = (
             _env_csv(
@@ -599,8 +574,8 @@ class Settings:
                 raw_wp,
                 frozenset(WeatherProviderName),
                 label="providers",
-                reject_blank_entries=False,
-                reject_duplicates=False,
+                reject_blank=False,
+                reject_dups=False,
             )
             if raw_wp is not None
             else None
@@ -645,7 +620,7 @@ class Settings:
             qweather_credential_id=_opt_env("QWEATHER_CREDENTIAL_ID"),
             qweather_private_key=_opt_env("QWEATHER_PRIVATE_KEY"),
             qweather_jwt_lifetime_seconds=_env_int("QWEATHER_JWT_LIFETIME_SECONDS", 900, min_value=1, max_value=86_400),
-            qweather_base_url=(_env("QWEATHER_API_HOST").rstrip("/") or None),
+            qweather_base_url=_env("QWEATHER_API_HOST").rstrip("/") or None,
             nea_api_key=_opt_env("NEA_API_KEY"),
             open_meteo_api_key=_opt_env("OPEN_METEO_API_KEY"),
             aqicn_api_token=_opt_env("AQICN_API_TOKEN"),

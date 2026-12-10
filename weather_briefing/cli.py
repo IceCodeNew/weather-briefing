@@ -24,9 +24,10 @@ from .llm import LazyServiceStatusLLM, create_llm_provider
 from .persistence import (
     SQLiteStateStore,
     configure_logging,
-    locking,
+    daemon_state_owner,
     manage_rendered_text_diagnostics,
     runtime_diagnostics,
+    serialized_state_run,
 )
 from .service import BriefingService
 from .service_status import ServiceStatusMonitor, service_status_providers
@@ -195,7 +196,7 @@ async def run(
     forecast_date: str | None = None,
     run_now: bool = False,
 ) -> None:
-    async with locking.serialized_state_run(state_path_from_env()):
+    async with serialized_state_run(state_path_from_env()):
         settings = await asyncio.to_thread(Settings.from_env)
         configure_logging(debug=settings.debug)
         if forecast_date is not None and kind != "forecast":
@@ -275,7 +276,7 @@ async def run(
 
 
 async def run_service_status() -> None:
-    async with locking.serialized_state_run(state_path_from_env()):
+    async with serialized_state_run(state_path_from_env()):
         settings = await asyncio.to_thread(Settings.from_env)
         configure_logging(debug=settings.debug)
         if not settings.service_status_providers:
@@ -310,8 +311,8 @@ async def run_service_status() -> None:
 
 async def daemon() -> None:
     state_path = state_path_from_env()
-    with locking.daemon_state_owner(state_path):
-        async with locking.serialized_state_run(state_path):
+    with daemon_state_owner(state_path):
+        async with serialized_state_run(state_path):
             settings = await asyncio.to_thread(Settings.from_env)
         configure_logging(debug=settings.debug)
         _LOGGER.info("Starting weather-briefing daemon (timezone: %s)", settings.timezone.name)
