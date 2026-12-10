@@ -851,3 +851,330 @@ async def test_intent_regional_weather_supplements_and_optional_failure_isolatio
     assert "api-open.data.gov.sg" in seen_hosts
     output = capsys.readouterr().out
     assert output.count("Warm and mostly clear today") == 2
+
+
+async def test_intent_multi_location_isolation_and_scoped_rss(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    _write_json(
+        tmp_path / "locations.json",
+        [
+            {"id": "alpha", "name": "Alpha City", "latitude": 1.35, "longitude": 103.82, "language": "en"},
+            {"id": "beta", "name": "Beta City", "latitude": 35.68, "longitude": 139.65, "language": "zh-CN"},
+        ],
+    )
+    _write_json(
+        tmp_path / "rss-sources.json",
+        [
+            {
+                "id": "alpha-only",
+                "name": "Alpha Met",
+                "url": "https://feeds.example/alpha.xml",
+                "verbatim_title_patterns": ["Alpha Official"],
+                "location_ids": ["alpha"],
+            }
+        ],
+    )
+    _base_env(
+        monkeypatch,
+        tmp_path,
+        {
+            "PUBLISHER": "telegram",
+            "TELEGRAM_BOT_TOKEN": "bot-token",
+            "TELEGRAM_CHAT_ID": "chat-1",
+        },
+    )
+
+    rss_xml = """<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel><title>Alpha</title>
+      <item><guid>a-1</guid><title>Alpha Official Forecast</title><link>https://feeds.example/a1</link>
+        <pubDate>Mon, 15 Jun 2026 00:00:00 GMT</pubDate>
+        <description>&lt;p&gt;Alpha verbatim body.&lt;/p&gt;</description></item>
+    </channel></rss>"""
+    telegram_texts: list[str] = []
+    llm_regions: list[tuple[str, int]] = []
+
+    def handle_http(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "feeds.example/alpha.xml" in url:
+            return httpx.Response(200, text=rss_xml, headers={"content-type": "application/rss+xml"})
+        if "air-quality-api.open-meteo.com" in url:
+            return httpx.Response(200, json=_open_meteo_air_quality_json())
+        if "api.open-meteo.com" in url:
+            return httpx.Response(200, json=_open_meteo_weather_json())
+        if "api.telegram.org" in url:
+            telegram_texts.append(str(json.loads(request.content)["text"]))
+            return httpx.Response(200, json={"ok": True})
+        pytest.fail(f"Unexpected HTTP request: {url}")
+
+    def handle_llm(kwargs: dict[str, object], _call: int) -> dict[str, object]:
+        messages = kwargs["messages"]
+        assert isinstance(messages, list)
+        last = messages[-1]
+        assert isinstance(last, dict)
+        raw = str(last.get("content", "")).split("\n\nReturn only a JSON object", maxsplit=1)[0]
+        payload = json.loads(raw)
+        llm_regions.append((payload["region"], len(payload["new_articles"])))
+        return _valid_forecast_json("weather:open-meteo", "allergen:open-meteo")
+
+    _patch_network_and_llm(monkeypatch, handle_http, lambda *_a, **_kw: _FakeAnyLLMClient(handle_llm))
+
+    await cli.run("forecast", enforce_window=False, at="2026-06-15T08:00:00+08:00", run_now=True)
+
+    assert llm_regions == [("Alpha City", 1), ("Beta City", 0)]
+    assert (tmp_path / "state" / "weather-alpha.sqlite3").is_file()
+    assert (tmp_path / "state" / "weather-beta.sqlite3").is_file()
+    assert sum("Alpha verbatim body." in text for text in telegram_texts) == 1
+
+
+async def test_intent_readonly_locations_backfill_continues_and_reuses_cache(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    loc_file = _write_json(tmp_path / "locations.json", [{"id": "sg", "name": "Singapore", "language": "en"}])
+    loc_file.chmod(0o444)
+    _base_env(monkeypatch, tmp_path)
+
+    geocode_calls = 0
+
+    def handle_http(request: httpx.Request) -> httpx.Response:
+        nonlocal geocode_calls
+        url = str(request.url)
+        if "geocoding-api.open-meteo.com" in url:
+            geocode_calls += 1
+            return httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {
+                            "name": "Singapore",
+                            "country_code": "SG",
+                            "latitude": 1.3521,
+                            "longitude": 103.8198,
+                            "timezone": "Asia/Singapore",
+                        }
+                    ]
+                },
+            )
+        if "api-open.data.gov.sg" in url:
+            return httpx.Response(503)
+        if "air-quality-api.open-meteo.com" in url:
+            return httpx.Response(200, json=_open_meteo_air_quality_json())
+        if "api.open-meteo.com" in url:
+            return httpx.Response(200, json=_open_meteo_weather_json())
+        pytest.fail(f"Unexpected HTTP request: {url}")
+
+    _patch_network_and_llm(
+        monkeypatch,
+        handle_http,
+        lambda *_a, **_kw: _FakeAnyLLMClient(
+            lambda _k, _c: _valid_forecast_json("weather:open-meteo", "allergen:open-meteo")
+        ),
+    )
+
+    try:
+        await cli.run("forecast", enforce_window=False, at="2026-06-15T08:00:00+08:00", run_now=True)
+        assert geocode_calls == 1
+        assert "Warm and mostly clear today" in capsys.readouterr().out
+
+        await cli.run("forecast", enforce_window=False, at="2026-06-15T08:30:00+08:00", run_now=True)
+        assert geocode_calls == 1
+        assert "Warm and mostly clear today" in capsys.readouterr().out
+    finally:
+        loc_file.chmod(0o644)
+
+
+async def test_intent_verbatim_retry_empty_verbatim_skip_stale_obs_and_deferred_carryover(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    _write_json(
+        tmp_path / "locations.json",
+        [{"id": "home", "name": "Test City", "latitude": 31.23, "longitude": 121.47, "language": "en"}],
+    )
+    _write_json(
+        tmp_path / "rss-sources.json",
+        [
+            {
+                "id": "met",
+                "name": "Met Office",
+                "url": "https://feeds.example/met.xml",
+                "verbatim_title_patterns": ["Verbatim"],
+            }
+        ],
+    )
+    _base_env(
+        monkeypatch,
+        tmp_path,
+        {
+            "PUBLISHER": "telegram",
+            "TELEGRAM_BOT_TOKEN": "bot-token",
+            "TELEGRAM_CHAT_ID": "chat-1",
+        },
+    )
+
+    rss_xml = """<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel><title>Met</title>
+      <item><guid>empty-v</guid><title>Verbatim Empty</title><link>https://feeds.example/empty</link>
+        <pubDate>Mon, 15 Jun 2026 00:00:00 GMT</pubDate>
+        <description>&lt;script&gt;ignored&lt;/script&gt;</description></item>
+      <item><guid>v-1</guid><title>Verbatim Part 1</title><link>https://feeds.example/v1</link>
+        <pubDate>Mon, 15 Jun 2026 00:10:00 GMT</pubDate>
+        <description>&lt;p&gt;First verbatim body.&lt;/p&gt;</description></item>
+      <item><guid>v-2</guid><title>Verbatim Part 2</title><link>https://feeds.example/v2</link>
+        <pubDate>Mon, 15 Jun 2026 00:20:00 GMT</pubDate>
+        <description>&lt;p&gt;Second verbatim body.&lt;/p&gt;</description></item>
+      <item><guid>note-1</guid><title>Hourly Note</title><link>https://feeds.example/n1</link>
+        <pubDate>Mon, 15 Jun 2026 01:00:00 GMT</pubDate>
+        <description>&lt;p&gt;Deferred note body.&lt;/p&gt;</description></item>
+    </channel></rss>"""
+
+    fail_second_verbatim = True
+    sent_texts: list[str] = []
+    seen_llm_payloads: list[dict[str, object]] = []
+    notify_answer = False
+
+    def handle_http(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "feeds.example/met.xml" in url:
+            return httpx.Response(200, text=rss_xml, headers={"content-type": "application/rss+xml"})
+        if "air-quality-api.open-meteo.com" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "timezone": "Asia/Shanghai",
+                    "current": {
+                        "time": "2026-06-15T04:00",
+                        "us_aqi": 99,
+                        "us_aqi_pm2_5": 95,
+                        "pm2_5": 35.0,
+                    },
+                },
+            )
+        if "api.open-meteo.com" in url:
+            return httpx.Response(200, json=_open_meteo_weather_json())
+        if "api.telegram.org" in url:
+            text = str(json.loads(request.content)["text"])
+            if fail_second_verbatim and "Second verbatim body." in text:
+                return httpx.Response(503, json={"description": "temporarily unavailable"})
+            sent_texts.append(text)
+            return httpx.Response(200, json={"ok": True})
+        pytest.fail(f"Unexpected HTTP request: {url}")
+
+    def handle_llm(kwargs: dict[str, object], _call: int) -> dict[str, object]:
+        messages = kwargs["messages"]
+        assert isinstance(messages, list)
+        last = messages[-1]
+        assert isinstance(last, dict)
+        raw = str(last.get("content", "")).split("\n\nReturn only a JSON object", maxsplit=1)[0]
+        payload = json.loads(raw)
+        if "candidate_message" in payload:
+            return {"should_notify": notify_answer}
+        seen_llm_payloads.append(payload)
+        return _valid_briefing_json("weather:open-meteo")
+
+    _patch_network_and_llm(monkeypatch, handle_http, lambda *_a, **_kw: _FakeAnyLLMClient(handle_llm))
+
+    await cli.run("briefing", enforce_window=False, at="2026-06-15T10:00:00+08:00")
+    assert sent_texts == []
+    raw_ctx = seen_llm_payloads[0].get("context_documents")
+    assert isinstance(raw_ctx, list)
+    first_ctx = [d.get("source_id") for d in raw_ctx if isinstance(d, dict)]
+    assert "air-quality:open-meteo" not in first_ctx
+
+    notify_answer = True
+    with pytest.raises(RuntimeError):
+        await cli.run("briefing", enforce_window=False, at="2026-06-15T11:00:00+08:00")
+    raw_deferred = seen_llm_payloads[1].get("deferred_articles")
+    assert isinstance(raw_deferred, list)
+    deferred_titles = [a.get("title") for a in raw_deferred if isinstance(a, dict)]
+    assert "Hourly Note" in deferred_titles
+    assert "Verbatim Empty" not in deferred_titles
+    assert sum("First verbatim body." in t for t in sent_texts) == 1
+    assert sum("Second verbatim body." in t for t in sent_texts) == 0
+
+    fail_second_verbatim = False
+    notify_answer = False
+    await cli.run("briefing", enforce_window=False, at="2026-06-15T12:00:00+08:00")
+    assert sum("First verbatim body." in t for t in sent_texts) == 1
+    assert sum("Second verbatim body." in t for t in sent_texts) == 1
+    assert sum("Verbatim Empty" in t for t in sent_texts) == 0
+
+
+async def test_intent_operational_alerts_for_rss_failures_stale_feeds_and_service_status_only(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    _write_json(
+        tmp_path / "locations.json",
+        [{"id": "home", "name": "Test City", "latitude": 31.23, "longitude": 121.47, "language": "en"}],
+    )
+    _write_json(
+        tmp_path / "rss-sources.json",
+        [{"id": "broken-feed", "name": "Broken", "url": "https://feeds.example/broken.xml"}],
+    )
+    _base_env(
+        monkeypatch,
+        tmp_path,
+        {
+            "PUBLISHER": "telegram",
+            "TELEGRAM_BOT_TOKEN": "bot-token",
+            "TELEGRAM_CHAT_ID": "chat-1",
+            "RSS_MAX_ATTEMPTS": "1",
+            "RSS_FAILURE_THRESHOLD": "2",
+            "RSS_STALE_HOURS": "12",
+        },
+    )
+
+    telegram_texts: list[str] = []
+    fail_weather = False
+
+    def handle_http(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "feeds.example/broken.xml" in url:
+            return httpx.Response(500)
+        if "air-quality-api.open-meteo.com" in url:
+            return httpx.Response(200, json=_open_meteo_air_quality_json())
+        if "api.open-meteo.com" in url:
+            if fail_weather:
+                return httpx.Response(503)
+            return httpx.Response(200, json=_open_meteo_weather_json())
+        if "api.telegram.org" in url:
+            telegram_texts.append(str(json.loads(request.content)["text"]))
+            return httpx.Response(200, json={"ok": True})
+        if "status.openai.com" in url:
+            rss = """<?xml version="1.0" encoding="UTF-8"?>
+            <rss version="2.0"><channel><title>OpenAI</title>
+              <item><guid>inc-done</guid><title>Resolved</title><link>https://status.openai.com/1</link>
+                <pubDate>Mon, 15 Jun 2026 00:00:00 GMT</pubDate>
+                <description>&lt;p&gt;&lt;strong&gt;Resolved&lt;/strong&gt; - Fixed.&lt;/p&gt;</description></item>
+            </channel></rss>"""
+            return httpx.Response(200, text=rss, headers={"content-type": "application/rss+xml"})
+        pytest.fail(f"Unexpected HTTP request: {url}")
+
+    _patch_network_and_llm(
+        monkeypatch,
+        handle_http,
+        lambda *_a, **_kw: _FakeAnyLLMClient(
+            lambda _k, _c: _valid_forecast_json("weather:open-meteo", "allergen:open-meteo")
+        ),
+    )
+
+    await cli.run("forecast", enforce_window=False, at="2026-06-15T08:00:00+08:00", run_now=True)
+    await cli.run("forecast", enforce_window=False, at="2026-06-15T09:00:00+08:00", run_now=True)
+    assert any("Weather RSS sources repeatedly failed" in t for t in telegram_texts)
+
+    await cli.run("forecast", enforce_window=False, at="2026-06-15T22:00:00+08:00", run_now=True)
+    assert any("Weather RSS sources have not updated" in t for t in telegram_texts)
+
+    fail_weather = True
+    with pytest.raises(RuntimeError):
+        await cli.run("forecast", enforce_window=False, at="2026-06-15T23:00:00+08:00", run_now=True)
+    assert any("Weather briefing task failed" in t for t in telegram_texts)
+
+    (tmp_path / "locations.json").unlink()
+    monkeypatch.setenv("SERVICE_STATUS_PROVIDERS", "openai")
+    monkeypatch.setenv("SERVICE_STATUS_PUBLISHERS", "telegram")
+    await cli.run_service_status()

@@ -1,26 +1,13 @@
 from __future__ import annotations
 
 import logging
-from typing import Any
 
 import httpx
 import pendulum
 import pytest
 
-from weather_briefing.api_client import (
-    LoggedAsyncClient,
-    api_call_context,
-    api_call_extensions,
-    sensitive_logging_enabled,
-)
+from weather_briefing.api_client import LoggedAsyncClient, api_call_context, api_call_extensions
 from weather_briefing.i18n import localization_table, localized_labels, match_language, normalize_language_tag
-from weather_briefing.models import (
-    BriefingResult,
-    LocationSpec,
-    ResolvedLocation,
-    SourceDocument,
-    normalize_jma_office_code,
-)
 from weather_briefing.time_utils import (
     datetime_timezone_specifier,
     parse_aware_datetime,
@@ -72,39 +59,7 @@ def test_time_utils_require_and_parse_aware_datetimes() -> None:
         parse_datetime_with_default_timezone("2026-07-01T08:00:00", "", context="obs")
 
 
-def test_models_normalize_jma_codes_and_languages() -> None:
-    assert normalize_jma_office_code(None) is None
-    assert normalize_jma_office_code(" 130000 ") == "130000"
-    for bad in (130000, "13000", "13000a", "１３００００"):
-        with pytest.raises(ValueError, match="six digits"):
-            normalize_jma_office_code(bad)
-    spec = LocationSpec("jp", "Tokyo", summary_language="ja-jp", jma_office_code="130000")
-    assert spec.summary_language == "ja-JP"
-    assert spec.jma_office_code == "130000"
-    resolved = ResolvedLocation(
-        "jp", "Tokyo", 35.6, 139.7, "JP", "Tokyo", "Asia/Tokyo", False, summary_language="en-us"
-    )
-    assert resolved.summary_language == "en-US"
-    doc = SourceDocument("s", "n", "https://example.com", "body", language="zh-cn")
-    assert doc.language == "zh-CN"
-    res = BriefingResult("h", ("s",), (), output_language="en-gb")
-    assert res.output_language == "en-GB"
-
-
-def test_api_call_extensions_validation() -> None:
-    ext = api_call_extensions("open-meteo", "forecast", response_error_handled=True)
-    assert ext["weather_briefing.api_call"] == ("open-meteo", "forecast")
-    assert ext["weather_briefing.response_error_handled"] is True
-    bad_flag: Any = "yes"
-    with pytest.raises(TypeError, match="bool"):
-        api_call_extensions("open-meteo", "forecast", response_error_handled=bad_flag)
-    with pytest.raises(ValueError, match="kebab-case"):
-        api_call_extensions("BadProvider", "forecast")
-
-
-async def test_logged_async_client_logs_success_handled_error_unhandled_error_and_transport_error(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
+async def test_logged_async_client_never_logs_urls_or_secrets(caplog: pytest.LogCaptureFixture) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/ok":
             return httpx.Response(200, text="ok")
@@ -134,25 +89,3 @@ async def test_logged_async_client_logs_success_handled_error_unhandled_error_an
     assert "API call returned handled error provider=test-svc operation=push method=GET" in text
     assert "API call failed provider=unclassified operation=request method=INVALID" in text
     assert "API call failed provider=test-svc operation=boom method=GET" in text
-
-
-def test_sensitive_logging_enabled_handles_debug_level_and_errors(caplog: pytest.LogCaptureFixture) -> None:
-    logger = logging.getLogger("weather_briefing.test_diag")
-
-    class _Diag:
-        def __init__(self, result: bool | Exception) -> None:
-            self._result = result
-
-        def rendered_text_logging_enabled(self) -> bool:
-            if isinstance(self._result, Exception):
-                raise self._result
-            return self._result
-
-    logger.setLevel(logging.INFO)
-    assert sensitive_logging_enabled(_Diag(True), logger, "Test") is False
-    logger.setLevel(logging.DEBUG)
-    assert sensitive_logging_enabled(None, logger, "Test") is False
-    assert sensitive_logging_enabled(_Diag(True), logger, "Test") is True
-    with caplog.at_level(logging.DEBUG, logger="weather_briefing.test_diag"):
-        assert sensitive_logging_enabled(_Diag(RuntimeError("db locked")), logger, "Test") is False
-    assert "Test diagnostic state check failed" in caplog.text

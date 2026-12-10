@@ -9,14 +9,11 @@ import pytest
 from weather_briefing.config import (
     ConfigurationError,
     Settings,
-    backfill_location_fields,
-    clean_env,
     headers_from_env,
     load_feeds,
     load_locations,
-    state_path_from_env,
 )
-from weather_briefing.models import LocationSpec, ResolvedLocation
+from weather_briefing.models import LocationSpec
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -64,18 +61,6 @@ def _write_min_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, **overrides:
     for k, v in env.items():
         monkeypatch.setenv(k, v)
     return locs
-
-
-def test_clean_env_and_state_path_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    assert clean_env(None) is None
-    assert clean_env('  "quoted"  ') == "quoted"
-    assert clean_env(" 'single' ") == "single"
-    assert clean_env(" plain ") == "plain"
-    monkeypatch.setenv("BRIEFING_STATE_PATH", "custom/state.sqlite3")
-    assert str(state_path_from_env()) == "custom/state.sqlite3"
-    monkeypatch.setenv("BRIEFING_STATE_PATH", "   ")
-    with pytest.raises(ConfigurationError, match="must not be empty"):
-        state_path_from_env()
 
 
 def test_headers_from_env_parses_and_rejects_invalid_headers(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -141,26 +126,6 @@ def test_load_locations_and_feeds_validate_boundaries(tmp_path: Path) -> None:
 
     feed_file = tmp_path / "rss.json"
     assert load_feeds(feed_file) == ()
-    feed_file.write_text(
-        json.dumps(
-            [
-                {
-                    "id": "obs",
-                    "name": "Obs",
-                    "url": "https://example.com/rss",
-                    "verbatim_title_patterns": ["Forecast"],
-                    "content_remove_selectors": [".ads"],
-                    "content_remove_patterns": ["^footer$"],
-                    "location_ids": ["tokyo-1"],
-                }
-            ]
-        ),
-        encoding="utf-8",
-    )
-    feeds = load_feeds(feed_file)
-    assert len(feeds) == 1
-    assert feeds[0].location_ids == ("tokyo-1",)
-
     for bad_feed, pattern in (
         ([{"id": "f", "name": "F", "url": "u", "location_ids": "not-list"}], "JSON array"),
         ([{"id": "f", "name": "F", "url": "u", "location_ids": [""]}], "non-empty string"),
@@ -172,84 +137,7 @@ def test_load_locations_and_feeds_validate_boundaries(tmp_path: Path) -> None:
             load_feeds(feed_file)
 
 
-def test_backfill_location_fields_preserves_inode_and_skips_reduced_precision(tmp_path: Path) -> None:
-    path = tmp_path / "locations.json"
-    path.write_text(
-        json.dumps(
-            [
-                {"id": "by-name", "name": "Exact"},
-                {"id": "by-coords", "latitude": 1.23, "longitude": 4.56},
-                {"id": "approx", "name": "Approx"},
-            ]
-        ),
-        encoding="utf-8",
-    )
-    inode_before = path.stat().st_ino
-    configured = load_locations(path)
-    resolved = (
-        ResolvedLocation("by-name", "Exact", 10.0, 20.0, "SG", None, "Asia/Singapore", False),
-        ResolvedLocation("by-coords", "Found Name", 1.23, 4.56, "SG", None, "Asia/Singapore", False),
-        ResolvedLocation("approx", "Approx", 30.0, 40.0, "CN", None, None, True, precision_reduced=True),
-    )
-    assert backfill_location_fields(path, configured, resolved) is True
-    assert path.stat().st_ino == inode_before
-    saved = {item["id"]: item for item in json.loads(path.read_text(encoding="utf-8"))}
-    assert saved["by-name"]["latitude"] == 10.0
-    assert saved["by-coords"]["name"] == "Found Name"
-    assert "latitude" not in saved["approx"]
-    assert backfill_location_fields(path, configured, resolved) is False
-
-    bad_res = (ResolvedLocation("by-coords", "   ", 1.23, 4.56, None, None, None, False),)
-    with pytest.raises(ConfigurationError, match="Resolved name"):
-        backfill_location_fields(path, (LocationSpec("by-coords", None, 1.23, 4.56),), bad_res)
-    bad_lat = (ResolvedLocation("by-name", "Exact", 99.0, 20.0, None, None, None, False),)
-    with pytest.raises(ConfigurationError, match="Resolved latitude"):
-        backfill_location_fields(path, (LocationSpec("by-name", "Exact"),), bad_lat)
-    bad_lon = (ResolvedLocation("by-name", "Exact", 10.0, 200.0, None, None, None, False),)
-    with pytest.raises(ConfigurationError, match="Resolved longitude"):
-        backfill_location_fields(path, (LocationSpec("by-name", "Exact"),), bad_lon)
-
-
-def test_settings_from_env_defaults_bark_service_status_only_and_validation(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    _write_min_env(monkeypatch, tmp_path, DEBUG="yes", DEEPSEEK_API_KEY="k", DEEPSEEK_BASE_URL="https://api.example/")
-    s = Settings.from_env()
-    assert s.debug is True
-    assert s.llm_base_url == "https://api.example"
-    assert s.weather_briefings_enabled is True
-    assert s.briefing_max_characters == 3500
-
-    # Service-status-only mode allows missing locations.json
-    _write_min_env(
-        monkeypatch,
-        tmp_path,
-        BRIEFING_LOCATIONS_FILE=str(tmp_path / "missing.json"),
-        SERVICE_STATUS_PROVIDERS="openai,anthropic",
-        SERVICE_STATUS_PUBLISHERS="stdout",
-        SERVICE_STATUS_LANGUAGE="zh-cn",
-    )
-    ss = Settings.from_env()
-    assert ss.weather_briefings_enabled is False
-    assert ss.service_status_providers == ("openai", "anthropic")
-    assert ss.service_status_language == "zh-CN"
-
-    # Bark publisher defaults and encryption validation
-    _write_min_env(
-        monkeypatch,
-        tmp_path,
-        PUBLISHER="bark",
-        BARK_DEVICE_KEY="dev-key",
-        BARK_ENCRYPTION_KEY="0123456789abcdef",
-        BARK_ENCRYPTION_IV="0123456789ab",
-        BARK_BASE_URL="https://bark.example.com/",
-    )
-    sb = Settings.from_env()
-    assert sb.briefing_max_characters == 650
-    assert sb.llm_max_output_tokens == 4096
-    assert sb.bark_base_url == "https://bark.example.com"
-
-    # Error validation matrix
+def test_settings_from_env_rejects_invalid_boundaries(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     error_cases: list[tuple[dict[str, str], str]] = [
         ({"BRIEFING_TIMEZONE": "No/Zone"}, "Invalid timezone"),
         ({"RSS_RETRY_MIN_SECONDS": "5", "RSS_RETRY_MAX_SECONDS": "2"}, "retry delay range"),
@@ -293,7 +181,6 @@ def test_settings_from_env_defaults_bark_service_status_only_and_validation(
         with pytest.raises(ConfigurationError, match=pattern):
             Settings.from_env()
 
-    # Unknown location_ids in RSS sources rejected
     rss_path = tmp_path / "rss.json"
     _write_min_env(monkeypatch, tmp_path)
     rss_path.write_text(

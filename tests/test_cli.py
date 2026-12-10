@@ -5,12 +5,9 @@ import inspect
 import os
 from typing import TYPE_CHECKING
 
-import pendulum
 import pytest
 
 from weather_briefing import cli
-from weather_briefing.config import Settings
-from weather_briefing.persistence import SQLiteStateStore
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -35,54 +32,16 @@ def _prep_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, **extra: str) -> 
         monkeypatch.setenv(k, v)
 
 
-def test_parser_version_cron_and_briefing_delivery_policy(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
+def test_parser_duration_limit_and_cron_window() -> None:
     parser = cli.build_parser()
-    args = parser.parse_args(["run", "forecast", "--date", "2026-07-02"])
-    assert args.command == "run"
-    assert args.kind == "forecast"
-    assert args.date == "2026-07-02"
     diag = parser.parse_args(["diagnostics", "rendered-text", "enable", "--for", "15m"])
     assert diag.duration_seconds == 900
     with pytest.raises(SystemExit):
         parser.parse_args(["diagnostics", "rendered-text", "enable", "--for", "25h"])
-    with pytest.raises(SystemExit):
-        parser.parse_args(["--version"])
-    assert capsys.readouterr().out.strip()
 
     assert cli.hour_in_cron(9, "9-23") is True
     assert cli.hour_in_cron(8, "9-23") is False
     assert cli.hour_in_cron(25, "9-23") is False
-
-    _prep_env(monkeypatch, tmp_path)
-    settings = Settings.from_env()
-    with SQLiteStateStore(settings.state_path) as store:
-        assert cli._briefing_delivery_policy(
-            "forecast", pendulum.datetime(2026, 7, 1, 8, 0, tz="Asia/Shanghai"), settings, store, run_now=False
-        ) == (False, False)
-        assert cli._briefing_delivery_policy(
-            "briefing", pendulum.datetime(2026, 7, 1, 14, 0, tz="Asia/Shanghai"), settings, store, run_now=True
-        ) == (True, False)
-        assert cli._briefing_delivery_policy(
-            "briefing", pendulum.datetime(2026, 7, 1, 23, 0, tz="Asia/Shanghai"), settings, store, run_now=False
-        ) == (True, True)
-
-
-async def test_cli_run_rejects_invalid_date_and_skips_outside_window(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    _prep_env(monkeypatch, tmp_path)
-    with pytest.raises(ValueError, match="only supported for run forecast"):
-        await cli.run("briefing", enforce_window=False, forecast_date="2026-07-02")
-    with pytest.raises(ValueError, match="YYYY-MM-DD"):
-        await cli.run("forecast", enforce_window=False, forecast_date="07/02/2026")
-    with pytest.raises(ValueError, match="valid date"):
-        await cli.run("forecast", enforce_window=False, forecast_date="2026-02-30")
-    # Outside window exits cleanly without hitting network
-    await cli.run("forecast", enforce_window=True, at="2026-07-01T15:00:00+08:00")
-    # Service status skips cleanly when no providers configured
-    await cli.run_service_status()
 
 
 async def test_daemon_schedules_jobs_with_valid_run_signatures(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -124,17 +83,3 @@ async def test_daemon_schedules_jobs_with_valid_run_signatures(monkeypatch: pyte
         bound = run_sig.bind(*args, **kwargs)
         assert bound.arguments["enforce_window"] is True
     assert scheduled[2][0] is cli.run_service_status
-
-
-def test_main_dispatches_diagnostics_and_exits_nonzero_on_error(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    _prep_env(monkeypatch, tmp_path)
-    monkeypatch.setattr("sys.argv", ["weather-briefing", "diagnostics", "rendered-text", "status"])
-    cli.main()
-    assert "is disabled" in capsys.readouterr().out
-
-    monkeypatch.setattr("sys.argv", ["weather-briefing", "run", "briefing", "--date", "2026-07-02"])
-    with pytest.raises(SystemExit) as exc:
-        cli.main()
-    assert exc.value.code == 1

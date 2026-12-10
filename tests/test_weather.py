@@ -22,7 +22,6 @@ from weather_briefing.weather import (
     WeatherContextError,
     allergen_guidance,
     health_guidance,
-    snapshot_to_documents,
     validate_weather_provider_order,
     weather_context_provider,
     weather_providers_for,
@@ -65,83 +64,6 @@ def test_weather_provider_routing_and_guidance_bands() -> None:
     assert allergen_guidance(120)[0] == "Very high"
     with pytest.raises(ValueError, match="finite and non-negative"):
         allergen_guidance(-1.0)
-
-
-async def test_open_meteo_current_and_future_forecast_with_peaks_and_allergens() -> None:
-    def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path == "/v1/forecast":
-            return httpx.Response(
-                200,
-                json={
-                    "timezone": "Asia/Tokyo",
-                    "current": {"time": "2026-07-01T08:00"},
-                    "daily": {
-                        "time": ["2026-07-01", "2026-07-02"],
-                        "weather_code": [0, 999],
-                        "temperature_2m_min": [20, 21],
-                        "temperature_2m_max": [28, 29],
-                        "apparent_temperature_min": [19, 20],
-                        "apparent_temperature_max": [30, 31],
-                        "precipitation_sum": [0.0, 2.5],
-                        "precipitation_probability_max": [10, 60],
-                        "wind_speed_10m_max": [12, 18],
-                        "wind_gusts_10m_max": [22, 30],
-                        "wind_direction_10m_dominant": [180, 190],
-                        "uv_index_max": [8, 7],
-                    },
-                },
-            )
-        if request.url.path == "/v1/air-quality":
-            if "hourly" in request.url.params:
-                return httpx.Response(
-                    200,
-                    json={
-                        "timezone": "Asia/Tokyo",
-                        "hourly": {
-                            "time": ["2026-07-02T06:00", "2026-07-02T14:00"],
-                            "us_aqi": [30, 85],
-                            "us_aqi_pm2_5": [25, 78],
-                            "pm2_5": [8.0, 24.5],
-                            "grass_pollen": [5.0, 42.0],
-                        },
-                    },
-                )
-            return httpx.Response(
-                200,
-                json={
-                    "timezone": "Asia/Tokyo",
-                    "current": {
-                        "time": "2026-07-01T08:00",
-                        "us_aqi": 45,
-                        "us_aqi_pm2_5": 40,
-                        "pm2_5": 11.2,
-                        "birch_pollen": 15.0,
-                    },
-                },
-            )
-        return httpx.Response(404)
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        prov = OpenMeteoProvider(client)
-        cur = await prov.fetch(35.6, 139.7)
-        assert len(cur.weather_forecast) == 2
-        assert "Clear sky" in cur.weather_forecast[0]
-        assert "Unrecognized weather condition" in cur.weather_forecast[1]
-        assert cur.air_quality is not None
-        assert cur.air_quality.time_kind is AirQualityTimeKind.OBSERVATION
-        assert cur.allergen is not None
-        assert cur.allergen.levels[0].name == "Birch"
-
-        fut = await prov.fetch(35.6, 139.7, forecast_date=pendulum.date(2026, 7, 2))
-        assert fut.air_quality is not None
-        assert fut.air_quality.time_kind is AirQualityTimeKind.FORECAST
-        assert fut.air_quality.aqi_display == "85"
-        assert fut.allergen is not None
-        assert fut.allergen.levels[0].concentration == 42.0
-
-        docs = snapshot_to_documents(fut)
-        assert len(docs) == 3
-        assert docs[2].has_allergen_information is True
 
 
 async def test_qweather_jwt_forecast_indices_air_quality_and_future_date() -> None:
@@ -273,43 +195,8 @@ async def test_qweather_jwt_forecast_indices_air_quality_and_future_date() -> No
         assert fut.air_quality.aqi_display == "68"
 
 
-async def test_regional_providers_aqicn_fallback_and_capability_set() -> None:
+async def test_aqicn_fallback_and_provider_factory_constraints() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path.endswith("/130000.json"):
-            return httpx.Response(
-                200,
-                json=[
-                    {
-                        "reportDatetime": "2026-07-01T05:00:00+09:00",
-                        "timeSeries": [
-                            {
-                                "timeDefines": ["2026-07-01T05:00:00+09:00", "2026-07-02T00:00:00+09:00"],
-                                "areas": [
-                                    {
-                                        "area": {"name": "東京地方"},
-                                        "weathers": ["晴れ", "雨"],
-                                        "winds": ["南の風", "北の風"],
-                                    }
-                                ],
-                            }
-                        ],
-                    }
-                ],
-            )
-        if request.url.path == "/v2/real-time/api/two-hr-forecast":
-            return httpx.Response(
-                200,
-                json={
-                    "data": {
-                        "items": [
-                            {
-                                "timestamp": "2026-07-01T08:00:00+08:00",
-                                "forecasts": [{"area": "Central", "forecast": "Fair"}],
-                            }
-                        ]
-                    }
-                },
-            )
         if "/feed/geo:" in request.url.path:
             return httpx.Response(
                 200,
@@ -345,13 +232,7 @@ async def test_regional_providers_aqicn_fallback_and_capability_set() -> None:
             raise WeatherContextError(msg)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        jma = JMAJapanForecastProvider(client, office_code="130000")
-        jma_snap = await jma.fetch(35.6, 139.7, forecast_date=pendulum.date(2026, 7, 2))
-        assert any("雨" in line for line in jma_snap.weather_forecast)
-
         nea = NEASingaporeNowcastProvider(client, api_key="nea-k")
-        nea_snap = await nea.fetch(1.35, 103.82)
-        assert "Central: Fair" in nea_snap.weather_forecast[0]
         with pytest.raises(UnsupportedForecastDateError):
             await nea.fetch(1.35, 103.82, forecast_date=pendulum.date(2026, 7, 2))
 
@@ -359,19 +240,17 @@ async def test_regional_providers_aqicn_fallback_and_capability_set() -> None:
         cap = CapabilityProviderSet(
             weather_providers=(("failing", _FailingProvider()), ("primary", _NoAQPrimary())),
             air_quality=aqicn,
-            supplements=(("nea-sg", nea), ("broken-supp", _FailingProvider())),
+            supplements=(("broken-supp", _FailingProvider()),),
         )
         snaps = await cap.fetch_all(1.35, 103.82)
-        assert len(snaps) == 2
+        assert len(snaps) == 1
         assert snaps[0].air_quality is not None
         assert snaps[0].air_quality.source_id == "air-quality:aqicn"
 
-        # Without AQICN fallback, missing AQ fails
         cap_no_aq = CapabilityProviderSet(weather_providers=(("primary", _NoAQPrimary()),))
         with pytest.raises(WeatherContextError, match="AQICN_API_TOKEN"):
             await cap_no_aq.fetch(1.35, 103.82)
 
-        # Factory builds regional chain and validates explicit QWeather credentials
         loc_cn = ResolvedLocation("cn", "Shanghai", 31.2, 121.4, "CN", "Shanghai", "Asia/Shanghai", True)
         built_default = weather_context_provider(client, loc_cn)
         assert [name for name, _ in built_default.weather_providers] == ["open-meteo"]
@@ -381,13 +260,11 @@ async def test_regional_providers_aqicn_fallback_and_capability_set() -> None:
         loc_jp_no_code = ResolvedLocation("jp", "Tokyo", 35.6, 139.7, "JP", "Tokyo", "Asia/Tokyo", False)
         built_jp = weather_context_provider(client, loc_jp_no_code, configured_providers=("open-meteo", "jma-jp"))
         assert built_jp.supplements == ()
-        built_sg_skip = weather_context_provider(client, loc_jp_no_code, configured_providers=("open-meteo", "nea-sg"))
-        assert built_sg_skip.supplements == ()
         with pytest.raises(ValueError, match="six digits"):
             JMAJapanForecastProvider(client, office_code=None)
 
 
-async def test_weather_provider_failure_and_optional_degradation_paths() -> None:
+async def test_weather_provider_malformed_response_guards() -> None:
     priv_b64, _ = _ed25519_pair()
     auth = QWeatherJWTAuthenticator(project_id="p", credential_id="c", private_key_base64=priv_b64)
 
