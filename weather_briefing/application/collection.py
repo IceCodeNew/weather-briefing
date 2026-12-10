@@ -25,8 +25,8 @@ from weather_briefing.weather import (
 if TYPE_CHECKING:
     import pendulum
 
+    from weather_briefing.persistence import SQLiteStateStore
     from weather_briefing.sources import RSSFeedSource
-    from weather_briefing.state import SQLiteStateStore
 
 _LOGGER = logging.getLogger("weather_briefing.service")
 _CURRENT_DOCUMENT_MAX_LAG_HOURS = 2

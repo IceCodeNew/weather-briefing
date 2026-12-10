@@ -8,7 +8,7 @@ if TYPE_CHECKING:
     import pendulum
 
     from weather_briefing.models import Article, ResolvedLocation, SourceDocument, WeatherWarning
-    from weather_briefing.state import SQLiteStateStore
+    from weather_briefing.persistence import SQLiteStateStore
 
 
 def serialize_article(article: Article) -> dict[str, object]:

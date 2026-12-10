@@ -15,7 +15,7 @@ if TYPE_CHECKING:
 
     from weather_briefing.delivery import DeliveryProvider
     from weather_briefing.models import ServiceStatusMessage, ServiceStatusSnapshot
-    from weather_briefing.persistence.service_status import SQLiteServiceStatusStore
+    from weather_briefing.persistence import SQLiteServiceStatusStore
 
 _LOGGER = logging.getLogger("weather_briefing.service_status")
 _LETTER = re.compile(r"[^\W\d_]", re.UNICODE)

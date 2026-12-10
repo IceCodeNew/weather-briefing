@@ -22,10 +22,11 @@ from .delivery import delivery_providers as _delivery_providers
 from .geocoding import create_location_resolver
 from .llm import LazyServiceStatusLLM
 from .llm import create_llm_provider as _llm_provider
+from .persistence import SQLiteStateStore
+from .persistence import configure_logging as _configure_logging
 from .persistence import locking as persistence_locking
-from .runtime_diagnostics import configure_logging as _configure_logging
-from .runtime_diagnostics import manage_rendered_text_diagnostics as _manage_rendered_text_diagnostics
-from .runtime_diagnostics import runtime_diagnostics as _runtime_diagnostics
+from .persistence import manage_rendered_text_diagnostics as _manage_rendered_text_diagnostics
+from .persistence import runtime_diagnostics as _runtime_diagnostics
 from .scheduling import briefing_delivery_policy as _briefing_delivery_policy
 from .scheduling import briefing_sent_today as _briefing_sent_today
 from .scheduling import in_schedule as _in_schedule
@@ -33,7 +34,6 @@ from .service import BriefingService
 from .service_status import ServiceStatusMonitor
 from .service_status import service_status_providers as _service_status_providers
 from .sources import RSSSource
-from .state import SQLiteStateStore
 from .time_utils import parse_aware_datetime
 from .weather import weather_context_provider as _weather_context_provider
 
@@ -291,6 +291,7 @@ def main() -> None:
             asyncio.run(run_service_status())
         elif args.command == "diagnostics":
             _manage_rendered_text_diagnostics(
+                state_path_from_env(),
                 args.diagnostics_action,
                 getattr(args, "duration_seconds", None),
             )

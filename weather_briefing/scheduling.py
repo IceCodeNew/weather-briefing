@@ -11,7 +11,7 @@ if TYPE_CHECKING:
     import pendulum
 
     from .config import Settings
-    from .state import SQLiteStateStore
+    from .persistence import SQLiteStateStore
 
 
 def in_schedule(kind: str, now: pendulum.DateTime, settings: Settings) -> bool:

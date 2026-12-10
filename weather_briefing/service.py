@@ -34,8 +34,8 @@ if TYPE_CHECKING:
         ResolvedLocation,
         SourceDocument,
     )
+    from .persistence import SQLiteStateStore
     from .sources import RSSFeedSource
-    from .state import SQLiteStateStore
     from .weather import WeatherContextProvider
 
 _LOGGER = logging.getLogger("weather_briefing.service")
