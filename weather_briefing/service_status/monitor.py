@@ -7,14 +7,13 @@ import re
 from typing import TYPE_CHECKING, Protocol
 
 from weather_briefing.llm import LLMError
+from weather_briefing.notification_decision import NotificationDecisionModel, assess_service_status_notification
 
 from .collection import collect_service_status
-from .notification import service_status_notification_assessment
 
 if TYPE_CHECKING:
     import pendulum
 
-    from weather_briefing.notification_decision import NotificationDecisionProvider
     from weather_briefing.persistence.service_status import ServiceStatusMessageState
 
     from .models import ServiceStatusMessage, ServiceStatusSnapshot
@@ -116,7 +115,7 @@ class ServiceStatusMonitor:
         providers: tuple[ServiceStatusProvider, ...],
         state: ServiceStatusStateStore,
         deliveries: tuple[tuple[str, ServiceStatusDelivery], ...],
-        decision_provider: NotificationDecisionProvider,
+        decision_provider: NotificationDecisionModel,
         translator: ServiceStatusTranslator | None = None,
         *,
         language: str = "en",
@@ -166,10 +165,12 @@ class ServiceStatusMonitor:
         ):
             should_notify = previous.should_notify
         else:
-            decision = await self._decision_provider.assess_notification(
-                service_status_notification_assessment(snapshot, message, previous)
+            should_notify = await assess_service_status_notification(
+                self._decision_provider,
+                snapshot,
+                message,
+                previous,
             )
-            should_notify = decision.should_notify
             self._state.mark_service_status_message_decided(
                 snapshot.source_id,
                 message.incident_id,

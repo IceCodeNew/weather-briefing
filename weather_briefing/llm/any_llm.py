@@ -12,7 +12,6 @@ from weather_briefing.data.any_llm_compatibility import (
     UNSUPPORTED_DEFAULT_HEADER_PROVIDERS,
     UNSUPPORTED_JSON_OBJECT_PROVIDERS,
 )
-from weather_briefing.notification_decision import NotificationDecision
 
 from . import any_llm_transport
 from .base import LLMOutputLimitError, SensitiveLLMDiagnostics, serialize_llm_payload
@@ -135,8 +134,7 @@ class AnyLLMStructuredProvider:
         self,
         system_prompt: str,
         payload: dict[str, object],
-    ) -> NotificationDecision:
-        """Evaluate one policy-owned notification prompt."""
+    ) -> bool:
         messages: list[dict[str, str]] = [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": serialize_llm_payload(payload)},
@@ -160,7 +158,7 @@ class AnyLLMStructuredProvider:
             )
             msg = "LLM notification decision reached output token limit"
             raise LLMOutputLimitError(msg) from exc
-        return NotificationDecision(should_notify=decode_notification_decision(response))
+        return decode_notification_decision(response)
 
     async def translate_service_status(
         self,

@@ -11,39 +11,15 @@ from .base import LLMRequestError
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
-    from weather_briefing.notification_decision import NotificationDecision
-
 _LOGGER = logging.getLogger("weather_briefing.llm")
 _Result = TypeVar("_Result")
 
 
 class CompleteLLMProvider(Protocol):
-    """Expose every LLM operation used by application composition."""
-
-    async def summarize(self, system_prompt: str, payload: dict[str, object]) -> dict[str, object]:
-        """Return one structured briefing response."""
-        ...
-
-    async def decide_notification(
-        self,
-        system_prompt: str,
-        payload: dict[str, object],
-    ) -> NotificationDecision:
-        """Evaluate one policy-owned notification prompt."""
-        ...
-
-    async def translate_service_status(
-        self,
-        title: str,
-        body: str,
-        target_language: str,
-    ) -> tuple[str, str]:
-        """Translate one official service-status message."""
-        ...
-
-    async def aclose(self) -> None:
-        """Close owned resources."""
-        ...
+    async def summarize(self, system_prompt: str, payload: dict[str, object]) -> dict[str, object]: ...
+    async def decide_notification(self, system_prompt: str, payload: dict[str, object]) -> bool: ...
+    async def translate_service_status(self, title: str, body: str, target_language: str) -> tuple[str, str]: ...
+    async def aclose(self) -> None: ...
 
 
 class FallbackLLMProvider:
@@ -102,8 +78,7 @@ class FallbackLLMProvider:
         self,
         system_prompt: str,
         payload: dict[str, object],
-    ) -> NotificationDecision:
-        """Assess notification value, falling back only after a request failure."""
+    ) -> bool:
         return await self._request(
             "decide-notification",
             lambda: self._primary.decide_notification(system_prompt, payload),

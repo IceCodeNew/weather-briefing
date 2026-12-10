@@ -17,12 +17,11 @@ from .application.context_history import (
 )
 from .application.context_history import bounded_context_history as _bounded_context_history
 from .application.context_history import context_budget_fingerprints as _context_budget_fingerprints
-from .application.notification import weather_notification_assessment
 from .application.payloads import build_briefing_payload
 from .application.summarization import summarize_validated
 from .delivery import DeliveryError, DeliveryProvider
 from .llm import LLMProvider, serialize_llm_payload
-from .notification_decision import NotificationDecision, NotificationDecisionProvider
+from .notification_decision import NotificationDecisionModel, assess_weather_notification
 from .time_utils import require_aware_datetime
 
 if TYPE_CHECKING:
@@ -53,7 +52,7 @@ class BriefingService:
         state: SQLiteStateStore,
         rss_source: RSSFeedSource,
         llm: LLMProvider,
-        notification_decisions: NotificationDecisionProvider,
+        notification_decisions: NotificationDecisionModel,
         delivery: DeliveryProvider,
         ops_delivery: DeliveryProvider,
         weather_context_provider: WeatherContextProvider | None = None,
@@ -321,7 +320,7 @@ class BriefingService:
                 },
             )
         if kind == "forecast" or (force_publish and not silent):
-            notification = NotificationDecision(should_notify=True)
+            should_notify = True
         else:
             previous_briefing = next(
                 (
@@ -331,14 +330,13 @@ class BriefingService:
                 ),
                 None,
             )
-            notification = await self._notification_decisions.assess_notification(
-                weather_notification_assessment(
-                    payload,
-                    result,
-                    previous_briefing.notification_payload if previous_briefing is not None else None,
-                )
+            should_notify = await assess_weather_notification(
+                self._notification_decisions,
+                payload,
+                result,
+                previous_briefing.notification_payload if previous_briefing is not None else None,
             )
-        if kind == "briefing" and not notification.should_notify and not force_publish:
+        if kind == "briefing" and not should_notify and not force_publish:
             _LOGGER.info("Briefing skipped: notification policy returned should_notify=False")
             self._save_result_state(
                 kind,
@@ -356,7 +354,7 @@ class BriefingService:
             source_articles,
             reference_context,
         )
-        publish_silently = silent and kind == "briefing" and not notification.should_notify
+        publish_silently = silent and kind == "briefing" and not should_notify
         await self._delivery.publish_briefing(message, silent=publish_silently)
         self._save_result_state(
             kind,

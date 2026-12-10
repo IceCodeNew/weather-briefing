@@ -19,7 +19,6 @@ from .command_parser import build_parser
 from .composition.delivery import delivery_provider as _delivery_provider
 from .composition.delivery import delivery_providers as _delivery_providers
 from .composition.llm import llm_provider as _llm_provider
-from .composition.notifications import notification_decision_service as _notification_decision_service
 from .composition.weather import weather_context_provider as _weather_context_provider
 from .config import ConfigurationError, Settings, backfill_location_fields, state_path_from_env
 from .geocoding import (
@@ -30,7 +29,6 @@ from .geocoding import (
     PrecisionReducingGeocodingProvider,
 )
 from .llm import LazyServiceStatusLLM
-from .notification_decision.policies import SERVICE_STATUS_NOTIFICATION_KIND, WEATHER_NOTIFICATION_KIND
 from .persistence import locking as persistence_locking
 from .runtime_diagnostics import configure_logging as _configure_logging
 from .runtime_diagnostics import manage_rendered_text_diagnostics as _manage_rendered_text_diagnostics
@@ -116,10 +114,6 @@ async def _run_unlocked(
         delivery = _delivery_provider(settings, client, diagnostics)
         llm_provider = await _llm_provider(settings, diagnostics)
         stack.push_async_callback(llm_provider.aclose)
-        notification_decisions = _notification_decision_service(
-            llm_provider,
-            (WEATHER_NOTIFICATION_KIND,),
-        )
         nominatim_provider = NominatimGeocodingProvider(client)
         resolver = CachedLocationResolver(
             PrecisionReducingGeocodingProvider(
@@ -168,7 +162,7 @@ async def _run_unlocked(
                         retry_max_seconds=settings.rss_retry_max_seconds,
                     ),
                     llm=llm_provider,
-                    notification_decisions=notification_decisions,
+                    notification_decisions=llm_provider,
                     delivery=delivery,
                     ops_delivery=delivery,
                     weather_context_provider=_weather_context_provider(settings, client, location),
@@ -209,16 +203,12 @@ async def run_service_status() -> None:
             deliveries = tuple(zip(settings.service_status_publishers, delivery_providers, strict=True))
             service_status_llm = LazyServiceStatusLLM(lambda: _llm_provider(settings, diagnostics))
             stack.push_async_callback(service_status_llm.aclose)
-            notification_decisions = _notification_decision_service(
-                service_status_llm,
-                (SERVICE_STATUS_NOTIFICATION_KIND,),
-            )
             with SQLiteStateStore(settings.state_path) as state:
                 monitor = ServiceStatusMonitor(
                     _service_status_providers(settings.service_status_providers, client),
                     state.service_status,
                     deliveries,
-                    notification_decisions,
+                    service_status_llm,
                     service_status_llm,
                     language=settings.service_status_language,
                 )
