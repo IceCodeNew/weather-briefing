@@ -383,13 +383,15 @@ async def daemon() -> None:
             scheduler.add_job(
                 run,
                 CronTrigger(hour=settings.greeting_hour, minute=settings.greeting_minute, timezone=settings.timezone),
-                args=("forecast", True),
+                args=("forecast",),
+                kwargs={"enforce_window": True},
                 max_instances=1,
             )
             scheduler.add_job(
                 run,
                 CronTrigger(hour=settings.hourly_cron, minute=0, timezone=settings.timezone),
-                args=("briefing", True),
+                args=("briefing",),
+                kwargs={"enforce_window": True},
                 max_instances=1,
             )
         if settings.service_status_providers:
