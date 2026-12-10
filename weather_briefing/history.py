@@ -8,7 +8,11 @@ from typing import TYPE_CHECKING, Literal
 from .llm import serialize_llm_payload
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from .models import SourceDocument
+
+_FINGERPRINT_CHUNK_SIZE = 64 * 1024
 
 Role = Literal["latest", "retention_baseline", "recent_change"]
 
@@ -34,12 +38,24 @@ def _doc_value(doc: SourceDocument) -> tuple[str, str, str, str, str | None]:
     return doc.name, doc.url, doc.language, doc.content, doc.history_summary
 
 
+def _encoded_chunks(text: str) -> Iterator[bytes]:
+    for start in range(0, len(text), _FINGERPRINT_CHUNK_SIZE):
+        yield text[start : start + _FINGERPRINT_CHUNK_SIZE].encode()
+
+
 def _fingerprint(role: str, doc: SourceDocument) -> str:
     h = hashlib.sha256()
     for part in (role, *_doc_value(doc)):
-        encoded = (part or "").encode()
-        h.update(len(encoded).to_bytes(8, "big"))
-        h.update(encoded)
+        text = part or ""
+        if len(text) <= _FINGERPRINT_CHUNK_SIZE:
+            encoded = text.encode()
+            h.update(len(encoded).to_bytes(8, "big"))
+            h.update(encoded)
+        else:
+            size = sum(len(chunk) for chunk in _encoded_chunks(text))
+            h.update(size.to_bytes(8, "big"))
+            for chunk in _encoded_chunks(text):
+                h.update(chunk)
     return h.hexdigest()
 
 
