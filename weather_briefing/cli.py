@@ -20,13 +20,7 @@ from .composition.weather import weather_context_provider as _weather_context_pr
 from .config import ConfigurationError, Settings, backfill_location_fields, state_path_from_env
 from .delivery import delivery_provider as _delivery_provider
 from .delivery import delivery_providers as _delivery_providers
-from .geocoding import (
-    CachedLocationResolver,
-    FallbackGeocodingProvider,
-    NominatimGeocodingProvider,
-    OpenMeteoGeocodingProvider,
-    PrecisionReducingGeocodingProvider,
-)
+from .geocoding import create_location_resolver
 from .llm import LazyServiceStatusLLM
 from .llm import create_llm_provider as _llm_provider
 from .persistence import locking as persistence_locking
@@ -114,20 +108,7 @@ async def _run_unlocked(
         delivery = _delivery_provider(settings, client, diagnostics)
         llm_provider = await _llm_provider(settings, diagnostics)
         stack.push_async_callback(llm_provider.aclose)
-        nominatim_provider = NominatimGeocodingProvider(client)
-        resolver = CachedLocationResolver(
-            PrecisionReducingGeocodingProvider(
-                FallbackGeocodingProvider(
-                    OpenMeteoGeocodingProvider(
-                        client,
-                        api_key=settings.geocoding_api_key,
-                    ),
-                    nominatim_provider,
-                )
-            ),
-            settings.geocoding_cache_path,
-            reverse_provider=nominatim_provider,
-        )
+        resolver = create_location_resolver(client, settings.geocoding_cache_path, api_key=settings.geocoding_api_key)
         _LOGGER.info("Resolving %d location(s)", len(settings.locations))
         resolutions = [await resolver.resolve_with_metadata(location) for location in settings.locations]
         locations = tuple(resolution.location for resolution in resolutions)
