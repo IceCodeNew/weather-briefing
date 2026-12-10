@@ -90,7 +90,8 @@ def weather_context_provider(  # noqa: C901, PLR0913
             if location.jma_office_code is None:
                 _val_fail("JMA provider requires locations.json jma_office_code")
             return JMAJapanForecastProvider(client, office_code=location.jma_office_code)
-        _val_fail(f"Unsupported weather provider: {n}")
+        msg = f"Unsupported weather provider: {n}"
+        raise ValueError(msg)
 
     main_pairs: list[tuple[str, WeatherContextProvider]] = []
     for name in main_names:
