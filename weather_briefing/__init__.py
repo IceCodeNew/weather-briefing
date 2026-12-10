@@ -1,3 +1,3 @@
 """Stateful weather briefing generator."""
 
-__version__ = "5.0.1-dev"
+__version__ = "6.0.0"
