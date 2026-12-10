@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol
 
 from .languages import normalize_language_tag
 
@@ -285,8 +285,10 @@ class BriefingResult:
 
 @dataclass(frozen=True, slots=True)
 class RenderedMessage:
-    """Pair rendered message content with its platform-visible length."""
-
     body: str
     visible_length: int
     title: str | None = None
+
+
+class RenderedTextDiagnostics(Protocol):
+    def rendered_text_logging_enabled(self) -> bool: ...

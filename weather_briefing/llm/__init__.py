@@ -1,3 +1,5 @@
+from weather_briefing.models import RenderedTextDiagnostics
+
 from .provider import (
     UNSUPPORTED_DEFAULT_HEADER_PROVIDERS,
     UNSUPPORTED_JSON_OBJECT_PROVIDERS,
@@ -15,7 +17,6 @@ from .schema import (
     LLMRequestError,
     LLMStructuredOutput,
     NotificationDecisionOutput,
-    RenderedTextDiagnostics,
     ServiceStatusTranslationOutput,
     decode_response,
     parse_result,

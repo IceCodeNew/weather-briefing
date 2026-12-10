@@ -12,6 +12,7 @@ from any_llm.exceptions import AnyLLMError, LengthFinishReasonError
 from pydantic import BaseModel, ValidationError
 
 from weather_briefing.api_client import api_call_context
+from weather_briefing.models import RenderedTextDiagnostics  # noqa: TC001
 
 from .schema import (
     LLMOutputLimitError,
@@ -19,7 +20,6 @@ from .schema import (
     LLMRequestError,
     LLMStructuredOutput,
     NotificationDecisionOutput,
-    RenderedTextDiagnostics,
     ServiceStatusTranslationOutput,
     decode_response,
     serialize_llm_payload,

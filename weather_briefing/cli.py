@@ -16,10 +16,10 @@ from dotenv import load_dotenv
 
 from .api_client import LoggedAsyncClient
 from .command_parser import build_parser
-from .composition.delivery import delivery_provider as _delivery_provider
-from .composition.delivery import delivery_providers as _delivery_providers
 from .composition.weather import weather_context_provider as _weather_context_provider
 from .config import ConfigurationError, Settings, backfill_location_fields, state_path_from_env
+from .delivery import delivery_provider as _delivery_provider
+from .delivery import delivery_providers as _delivery_providers
 from .geocoding import (
     CachedLocationResolver,
     FallbackGeocodingProvider,

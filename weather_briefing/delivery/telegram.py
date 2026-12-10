@@ -1,27 +1,46 @@
-"""Telegram Bot API delivery adapter."""
-
 from __future__ import annotations
 
 import logging
 from html.parser import HTMLParser
 from typing import TYPE_CHECKING
 
-import httpx
-
 from weather_briefing.api_client import api_call_extensions
 
-from . import telegram_reference
-from .base import DeliveryError, RenderedTextDiagnostics, rendered_text_logging_enabled
+from .base import DeliveryError, RenderedTextDiagnostics, publish_chunks
 
 if TYPE_CHECKING:
+    import httpx
+
     from weather_briefing.models import RenderedMessage
 
 _LOGGER = logging.getLogger("weather_briefing.publishers")
+_DESCRIPTION_MARKERS: tuple[tuple[str, str], ...] = (
+    ("chat not found", "chat-not-found"),
+    ("bot was blocked by the user", "bot-blocked"),
+    ("user is deactivated", "user-deactivated"),
+    ("not enough rights", "insufficient-rights"),
+    ("have no rights to send a message", "insufficient-rights"),
+    ("can't parse entities", "invalid-html"),
+    ("message is too long", "message-too-long"),
+    ("message text is empty", "empty-message"),
+    ("too many requests", "rate-limited"),
+)
+_STATUS_REASONS = {401: "bot-token-rejected", 403: "forbidden", 404: "bot-endpoint-not-found", 429: "rate-limited"}
+_CHANNEL_UNAVAILABLE = frozenset(
+    {
+        "bot-blocked",
+        "bot-endpoint-not-found",
+        "bot-token-rejected",
+        "chat-migrated",
+        "chat-not-found",
+        "forbidden",
+        "insufficient-rights",
+        "user-deactivated",
+    }
+)
 
 
 class TelegramPublisher:
-    """Publish rendered HTML messages through the Telegram Bot API."""
-
     MAX_MESSAGE_LENGTH = 4096
 
     def __init__(
@@ -31,8 +50,6 @@ class TelegramPublisher:
         chat_id: str,
         diagnostics: RenderedTextDiagnostics | None = None,
     ) -> None:
-        """Configure Telegram delivery and optional sensitive-text diagnostics."""
-        telegram_reference.telegram_error_classification()
         self._client = client
         self._url = f"https://api.telegram.org/bot{token}/sendMessage"
         self._chat_id = chat_id
@@ -45,13 +62,9 @@ class TelegramPublisher:
         single_message: bool = False,
         silent: bool = False,
     ) -> None:
-        """Publish one message, splitting it only when allowed."""
         if single_message and message.visible_length > self.MAX_MESSAGE_LENGTH:
             msg = "Telegram single message exceeds the platform limit"
-            raise DeliveryError(
-                msg,
-                reason="message-too-long",
-            )
+            raise DeliveryError(msg, reason="message-too-long")
         chunks = (message.body,) if single_message else split_message(message.body, self.MAX_MESSAGE_LENGTH)
         _LOGGER.info(
             "Telegram delivery prepared: visible_characters=%d payload_characters=%d chunks=%d "
@@ -62,100 +75,46 @@ class TelegramPublisher:
             single_message,
             silent,
         )
-        log_rendered_text = rendered_text_logging_enabled(self._diagnostics)
-        for index, chunk in enumerate(chunks, start=1):
-            if log_rendered_text:
-                _LOGGER.debug(
-                    "Sensitive rendered text diagnostic: stage=telegram-chunk-%d-of-%d body=%r",
-                    index,
-                    len(chunks),
-                    chunk,
-                )
-            try:
-                response = await self._client.post(
-                    self._url,
-                    json={
-                        "chat_id": self._chat_id,
-                        "text": chunk,
-                        "parse_mode": "HTML",
-                        "link_preview_options": {"is_disabled": True},
-                        "disable_notification": silent,
-                    },
-                    extensions=api_call_extensions(
-                        "telegram",
-                        "send-message",
-                        response_error_handled=True,
-                    ),
-                )
-                response.raise_for_status()
-            except httpx.HTTPStatusError as exc:
-                reason, channel_unavailable = telegram_error_reason(exc.response)
-                _LOGGER.warning(
-                    "Telegram delivery rejected index=%d/%d message_visible_characters=%d payload_characters=%d "
-                    "status_code=%d reason=%s",
-                    index,
-                    len(chunks),
-                    message.visible_length,
-                    len(chunk),
-                    exc.response.status_code,
-                    reason,
-                )
-                msg = f"Telegram delivery failed ({reason})"
-                raise DeliveryError(
-                    msg,
-                    reason=reason,
-                    channel_unavailable=channel_unavailable,
-                ) from None
-            except httpx.RequestError as exc:
-                _LOGGER.info(
-                    "Telegram delivery request failed index=%d/%d message_visible_characters=%d payload_characters=%d "
-                    "reason=%s",
-                    index,
-                    len(chunks),
-                    message.visible_length,
-                    len(chunk),
-                    type(exc).__name__,
-                )
-                msg = "Telegram delivery failed (request-error)"
-                raise DeliveryError(
-                    msg,
-                    reason="request-error",
-                ) from None
-            _LOGGER.debug(
-                "Telegram chunk accepted: index=%d/%d payload_characters=%d",
-                index,
-                len(chunks),
-                len(chunk),
-            )
+        await publish_chunks(
+            "Telegram",
+            chunks,
+            message.visible_length,
+            diagnostics=self._diagnostics,
+            send_chunk=lambda chunk: self._client.post(
+                self._url,
+                json={
+                    "chat_id": self._chat_id,
+                    "text": chunk,
+                    "parse_mode": "HTML",
+                    "link_preview_options": {"is_disabled": True},
+                    "disable_notification": silent,
+                },
+                extensions=api_call_extensions("telegram", "send-message", response_error_handled=True),
+            ),
+            classify_error=telegram_error_reason,
+        )
 
 
 def telegram_error_reason(response: httpx.Response) -> tuple[str, bool]:
-    """Classify a Telegram API error without logging its response body."""
-    classification = telegram_reference.telegram_error_classification()
     try:
         payload = response.json()
     except ValueError:
         payload = None
-
     if isinstance(payload, dict):
-        parameters = payload.get("parameters")
-        if isinstance(parameters, dict) and type(parameters.get("migrate_to_chat_id")) is int:
-            reason = classification.parameter_reasons["migrate_to_chat_id"]
-            return reason, reason in classification.channel_unavailable_reasons
-
+        params = payload.get("parameters")
+        if isinstance(params, dict) and type(params.get("migrate_to_chat_id")) is int:
+            return "chat-migrated", True
         description = payload.get("description")
         if isinstance(description, str):
-            normalized = description.casefold()
-            for marker, reason in classification.description_markers:
-                if marker in normalized:
-                    return reason, reason in classification.channel_unavailable_reasons
-
-    reason = classification.status_reasons.get(response.status_code, "api-error")
-    return reason, reason in classification.channel_unavailable_reasons
+            lowered = description.casefold()
+            for marker, reason in _DESCRIPTION_MARKERS:
+                if marker in lowered:
+                    return reason, reason in _CHANNEL_UNAVAILABLE
+    reason = _STATUS_REASONS.get(response.status_code, "api-error")
+    return reason, reason in _CHANNEL_UNAVAILABLE
 
 
 def split_message(body: str, limit: int) -> tuple[str, ...]:
-    """Split Telegram HTML into independently valid chunks."""
     if limit <= 0:
         msg = "Message split limit must be positive"
         raise ValueError(msg)
@@ -168,8 +127,6 @@ def split_message(body: str, limit: int) -> tuple[str, ...]:
 
 
 class _TelegramHTMLChunker(HTMLParser):
-    """Split Telegram HTML while making every chunk independently valid."""
-
     def __init__(self, limit: int) -> None:
         super().__init__(convert_charrefs=False)
         self._limit = limit
@@ -203,14 +160,10 @@ class _TelegramHTMLChunker(HTMLParser):
                 self._visible_length += len(data)
                 return
             split_at = data.rfind("\n", 0, available + 1)
-            if split_at > 0:
-                self._parts.append(data[:split_at])
-                self._visible_length += split_at
-                data = data[split_at:]
-            else:
-                self._parts.append(data[:available])
-                self._visible_length += available
-                data = data[available:]
+            cut = split_at if split_at > 0 else available
+            self._parts.append(data[:cut])
+            self._visible_length += cut
+            data = data[cut:]
             self._finish_chunk()
 
     def handle_entityref(self, name: str) -> None:
@@ -220,7 +173,6 @@ class _TelegramHTMLChunker(HTMLParser):
         self._append_entity(f"&#{name};")
 
     def finish(self) -> tuple[str, ...]:
-        """Flush and return all accumulated chunks."""
         self._finish_chunk()
         return tuple(self._chunks)
 
@@ -233,7 +185,7 @@ class _TelegramHTMLChunker(HTMLParser):
     def _finish_chunk(self) -> None:
         if self._visible_length == 0:
             return
-        closing_tags = (f"</{tag}>" for tag, _ in reversed(self._open_tags))
-        self._chunks.append("".join((*self._parts, *closing_tags)))
+        closing = (f"</{tag}>" for tag, _ in reversed(self._open_tags))
+        self._chunks.append("".join((*self._parts, *closing)))
         self._parts = [start_tag for _, start_tag in self._open_tags]
         self._visible_length = 0

@@ -35,10 +35,6 @@ class LLMProvider(Protocol):
     async def aclose(self) -> None: ...
 
 
-class RenderedTextDiagnostics(Protocol):
-    def rendered_text_logging_enabled(self) -> bool: ...
-
-
 def serialize_llm_payload(payload: object) -> str:
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
