@@ -40,7 +40,7 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: auto
-          version: "0.13.13"
+          version: "0.13.16"
       - run: uv lock --check
       - run: uv sync --frozen
       - uses: j178/prek-action@ffc18817213fd6a7359ef0c4a8f3bcbc1590bee2 # v3.1.2
