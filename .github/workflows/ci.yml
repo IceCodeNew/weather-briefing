@@ -40,10 +40,10 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: auto
-          version: "0.13.13"
+          version: "0.14.0"
       - run: uv lock --check
       - run: uv sync --frozen
-      - uses: j178/prek-action@ffc18817213fd6a7359ef0c4a8f3bcbc1590bee2 # v3.1.2
+      - uses: j178/prek-action@a823005f58e444f53aa44082571ac2cc45c38a87 # v3.1.3
       - run: uv run --frozen ruff check .
 
   hadolint:
@@ -60,7 +60,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: reviewdog/action-hadolint@a1cdd83bb88786e06c66709a6c7e0862c4ba575e # v1.57.0
+      - uses: reviewdog/action-hadolint@bebc46c4913984a56206be1a127c37470bc54b75 # v1.59.0
         with:
           hadolint_ignore: DL3007 SC2114
           reporter: github-check
